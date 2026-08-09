@@ -1,0 +1,22 @@
+Source: music-assistant-frontend
+Maintainer: "Matthias Urlichs" <matthias@urlichs.de>
+Section: python
+Priority: optional
+Build-Depends: dh-python, python3-setuptools, python3-all, debhelper (>= 13),
+  debhelper-compat (= 13), 
+Standards-Version: 3.9.6
+Homepage: 
+
+Package: python3-music-assistant-frontend
+Architecture: all
+Depends: ${misc:Depends}, ${python3:Depends},
+Description: The Music Assistant frontend
+  # Music Assistant frontend (Vue PWA)
+  .
+  The Music Assistant frontend/panel is developed in Vue, development instructions below.
+  .
+  ## Recommended IDE Setup
+  .
+  [VSCode](https://code.visualstudio.com/) + [Volar](https://marketplace.visualstudio.com/items?itemName=johnsoncodehk.volar) (and disable Vetur) + [TypeScript Vue Plugin (Volar)](https://marketplace.visualstudio.com/items?itemName=johnsoncodehk.vscode-typescript-vue-plugin).
+  .
+
