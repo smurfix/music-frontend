@@ -5,3 +5,7 @@
 /*.substvars
 /debhelper-build-stamp
 /python3-music-assistant-frontend
+
+# Debian build output
+/tmp-install/
+/wheels/
