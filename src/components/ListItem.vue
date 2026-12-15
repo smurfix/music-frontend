@@ -1,22 +1,27 @@
 <template>
   <v-list-item
-    v-hold="(v: Event) => $emit('menu', v)"
+    v-hold="onHold"
     v-bind="listItemProps"
     :class="listItemClasses"
+    @touchstart.passive="onTouchStart"
     @click="$emit('click', $event)"
+    @click.capture="swallowClickAfterHold"
     @click.right.prevent="(v: Event) => $emit('menu', v)"
     @input="(v: Event) => $emit('input', v)"
   >
     <template v-for="(_, name) in $slots" #[name]>
-      <slot :name="name"></slot>
+      <slot :name="name" />
     </template>
     <template v-if="$slots.append || showMenuBtn" #append>
-      <slot name="append"></slot>
+      <slot name="append" />
       <Button
         v-if="showMenuBtn"
         variant="icon"
         icon="mdi-dots-vertical"
-        aria-label="Show context menu"
+        :aria-label="
+          menuButtonLabel ||
+          (title ? `${$t('more_options')}: ${title}` : $t('more_options'))
+        "
         @click.stop="(v: Event) => $emit('menu', v)"
       />
     </template>
@@ -35,12 +40,17 @@ import {
   type ListItemEmits,
   type ListItemProps,
 } from "@/composables/useListItem";
+import { useHoldToOpenMenu } from "@/composables/useHoldToOpenMenu";
 
 const props = withDefaults(defineProps<ListItemProps>(), defaultListItemProps);
 
-defineEmits<ListItemEmits>();
+const emit = defineEmits<ListItemEmits>();
 
 const { listItemProps, listItemClasses } = useListItem(props);
+
+const { onHold, onTouchStart, swallowClickAfterHold } = useHoldToOpenMenu(
+  (evt: Event) => emit("menu", evt),
+);
 </script>
 
 <style scoped>

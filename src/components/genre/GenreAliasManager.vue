@@ -1,13 +1,18 @@
 <template>
-  <Container variant="default">
+  <section>
     <Toolbar
       :title="mappedAliasesTitle"
       :menu-items="aliasToolbarMenuItems"
       @title-clicked="toggleAliasSection"
     />
     <v-divider />
-    <v-list v-if="aliasSectionExpanded">
-      <ListItem v-for="alias in aliases" :key="alias">
+    <v-list v-if="aliasSectionExpanded" :class="bodyPadding">
+      <ListItem
+        v-for="alias in aliases"
+        :key="alias"
+        :link="canPromoteAlias(alias) && !operationInProgress"
+        @click="handleAliasClick(alias)"
+      >
         <template #prepend>
           <Route :size="20" />
         </template>
@@ -19,23 +24,23 @@
             size="icon-sm"
             :title="$t('promote_alias')"
             :disabled="operationInProgress"
-            @click="confirmPromoteAlias(alias)"
+            @click.stop="confirmPromoteAlias(alias)"
           >
-            <ArrowUpFromLine :size="20" />
+            <ArrowUpFromLine class="size-5" />
           </Button>
           <Button
             variant="ghost"
             size="icon-sm"
             :title="$t('remove_alias')"
             :disabled="operationInProgress"
-            @click="confirmRemoveAlias(alias)"
+            @click.stop="confirmRemoveAlias(alias)"
           >
-            <Trash2 :size="20" />
+            <Trash2 class="size-5" />
           </Button>
         </template>
       </ListItem>
     </v-list>
-  </Container>
+  </section>
 
   <LinkAliasDialog
     v-model="showLinkDialog"
@@ -65,7 +70,6 @@
 </template>
 
 <script setup lang="ts">
-import Container from "@/components/Container.vue";
 import CreateAliasDialog from "@/components/genre/CreateAliasDialog.vue";
 import LinkAliasDialog from "@/components/genre/LinkAliasDialog.vue";
 import PromoteAliasDialog from "@/components/genre/PromoteAliasDialog.vue";
@@ -73,6 +77,8 @@ import RemoveAliasDialog from "@/components/genre/RemoveAliasDialog.vue";
 import ListItem from "@/components/ListItem.vue";
 import Toolbar, { ToolBarMenuItem } from "@/components/Toolbar.vue";
 import { Button } from "@/components/ui/button";
+import { useSectionBodyPadding } from "@/composables/useDetailAdminCard";
+import { mappedAliases } from "@/helpers/genre";
 import { formatAliasName } from "@/helpers/utils";
 import { Genre } from "@/plugins/api/interfaces";
 import {
@@ -96,6 +102,7 @@ const props = defineProps<Props>();
 const emit = defineEmits<{ reload: [] }>();
 
 const { t } = useI18n();
+const bodyPadding = useSectionBodyPadding();
 
 const aliasSectionExpanded = ref(false);
 const operationInProgress = ref(false);
@@ -110,12 +117,9 @@ const canPromoteAlias = (alias: string): boolean => {
   return !props.existingGenreNames.has(alias.toLowerCase());
 };
 
-const aliases = computed(() => {
-  const genreName = props.genre.name?.toLowerCase();
-  return (props.genre.genre_aliases || [])
-    .filter((alias) => alias.toLowerCase() !== genreName)
-    .sort((a, b) => a.localeCompare(b));
-});
+const aliases = computed(() =>
+  mappedAliases(props.genre).sort((a, b) => a.localeCompare(b)),
+);
 
 const mappedAliasesTitle = computed(
   () => `${t("mapped_aliases")} (${aliases.value.length})`,
@@ -152,6 +156,12 @@ const confirmRemoveAlias = (alias: string) => {
 const confirmPromoteAlias = (alias: string) => {
   aliasToPromote.value = alias;
   showPromoteDialog.value = true;
+};
+
+const handleAliasClick = (alias: string) => {
+  if (!operationInProgress.value && canPromoteAlias(alias)) {
+    confirmPromoteAlias(alias);
+  }
 };
 
 const toggleAliasSection = () => {

@@ -1,54 +1,80 @@
 import MusicQuizPlayerView from "@/views/MusicQuizPlayerView.vue";
 import MusicQuizJoinForm from "@/components/music-quiz/MusicQuizJoinForm.vue";
+import MusicQuizRoundResultBanner from "@/components/music-quiz/MusicQuizRoundResultBanner.vue";
+import MusicQuizSessionHeader from "@/components/music-quiz/MusicQuizSessionHeader.vue";
 import type { MusicAssistantApi } from "@/plugins/api";
-import { webPlayer } from "@/plugins/web_player";
+import { webPlayer, WebPlayerMode } from "@/plugins/web_player";
 import { flushPromises, mount } from "@vue/test-utils";
-import { h, nextTick, ref } from "vue";
+import { h, nextTick, ref, type Slots } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   apiMock,
+  isGuestSession,
+  mockAskAfterJoin,
+  mockCelebrate,
   mockGameAdapterSetup,
   mockGetMusicQuizRoundScore,
   mockGetTrackLyrics,
-  mockListenInSetup,
+  mockHasMusicQuizWinner,
+  mockListenControlSetup,
   mockPrimeAudio,
   mockResolveMusicQuizDefinition,
+  mockRouterPush,
   mockToastError,
   mockToastSuccess,
   mockUseMusicQuizPlayer,
 } = vi.hoisted(() => ({
   apiMock: { state: { value: "connected" as string } },
+  isGuestSession: { value: false },
+  mockAskAfterJoin: vi.fn(),
+  mockCelebrate: vi.fn(),
   mockGameAdapterSetup: vi.fn(),
   mockGetMusicQuizRoundScore: vi.fn(),
   mockGetTrackLyrics: vi.fn<MusicAssistantApi["getTrackLyrics"]>(),
-  mockListenInSetup: vi.fn(),
+  mockHasMusicQuizWinner: vi.fn(),
+  mockListenControlSetup: vi.fn(),
   mockPrimeAudio: vi.fn(),
   mockResolveMusicQuizDefinition: vi.fn(),
+  mockRouterPush: vi.fn(),
   mockToastError: vi.fn(),
   mockToastSuccess: vi.fn(),
   mockUseMusicQuizPlayer: vi.fn(),
 }));
 
-vi.mock("@/components/ListenIn.vue", async () => {
-  const { h } = await import("vue");
+// The real control teleports a headphones toggle into the guest top bar and
+// talks to the server's listen-in API. The view only decides whether to show
+// it, which mode it gets, and when to ask after a join.
+vi.mock("@/components/music-quiz/MusicQuizListenControl.vue", async () => {
+  const { h, ref } = await import("vue");
   return {
     default: {
-      name: "ListenIn",
+      name: "MusicQuizListenControl",
       props: {
-        autoEnable: Boolean,
         mode: String,
       },
-      setup(props: { autoEnable?: boolean; mode?: string }) {
-        mockListenInSetup(props);
-        return () => h("div", { "data-testid": "listen-in" });
+      setup(
+        props: { mode?: string },
+        {
+          expose,
+          slots,
+        }: {
+          expose: (exposed: object) => void;
+          slots: Slots;
+        },
+      ) {
+        mockListenControlSetup(props);
+        expose({ busy: ref(false), askAfterJoin: mockAskAfterJoin });
+        return () =>
+          h("div", { "data-testid": "listen-control" }, slots.default?.());
       },
     },
   };
 });
 
 vi.mock("@/components/music-quiz/game_types", () => ({
-  getMusicQuizPhaseLabelKey: () => "providers.music_quiz.phase_answers_open",
+  getMusicQuizPhaseLabelKey: (_game: unknown, phase: string) =>
+    `phase:${phase}`,
   resolveMusicQuizDefinition: mockResolveMusicQuizDefinition,
   supportsMusicQuizListenIn: (
     game: {
@@ -67,7 +93,7 @@ vi.mock("@/composables/music-quiz/useMusicQuizPlayer", () => ({
 
 vi.mock("@/composables/music-quiz/useMusicQuizCelebration", () => ({
   useMusicQuizCelebration: () => ({
-    celebrate: vi.fn(),
+    celebrate: mockCelebrate,
   }),
 }));
 
@@ -76,6 +102,7 @@ vi.mock("@/helpers/music_quiz", () => ({
   getMusicQuizRoundScore: mockGetMusicQuizRoundScore,
   getMusicQuizRoundScoreLabel: () => "",
   getMusicQuizWinnerText: () => "",
+  hasMusicQuizWinner: mockHasMusicQuizWinner,
   rankMusicQuizPlayers: () => [],
 }));
 
@@ -103,19 +130,34 @@ vi.mock("@/plugins/i18n", () => ({
       (
         {
           "providers.music_quiz.game_starts_in": "Game starts in {0}",
+          "providers.music_quiz.return_to_host_panel": "Return to host panel",
         } as Record<string, string>
       )[key] ?? key;
     return message.replace("{0}", String(values[0] ?? ""));
   },
 }));
 
+vi.mock("@/plugins/auth", () => ({
+  authManager: {
+    isGuestAccessSession: () => isGuestSession.value,
+  },
+}));
+
 vi.mock("@/plugins/web_player", async () => {
   const { reactive } = await import("vue");
   return {
+    isPlaybackMode: (mode: string) =>
+      mode === "sendspin_only" || mode === "sendspin_with_controls",
     webPlayer: reactive({
       player_generation: 0,
+      player_id: "web-player" as string | null,
+      tabMode: "sendspin_only",
       primeAudio: mockPrimeAudio,
     }),
+    WebPlayerMode: {
+      CONTROLS_ONLY: "controls_only",
+      SENDSPIN_ONLY: "sendspin_only",
+    },
   };
 });
 
@@ -124,6 +166,10 @@ vi.mock("vue-sonner", () => ({
     error: mockToastError,
     success: mockToastSuccess,
   },
+}));
+
+vi.mock("vue-router", () => ({
+  useRouter: () => ({ push: mockRouterPush }),
 }));
 
 const currentRound = {
@@ -228,13 +274,22 @@ describe("MusicQuizPlayerView routing", () => {
 
   beforeEach(() => {
     apiMock.state.value = "connected";
+    mockCelebrate.mockReset();
     mockGameAdapterSetup.mockReset();
     mockGetMusicQuizRoundScore.mockReset();
+    mockHasMusicQuizWinner.mockReset();
+    mockHasMusicQuizWinner.mockReturnValue(false);
     mockGetTrackLyrics.mockReset();
-    mockListenInSetup.mockReset();
+    mockListenControlSetup.mockReset();
     mockPrimeAudio.mockReset();
     mockPrimeAudio.mockReturnValue(true);
+    mockAskAfterJoin.mockReset();
+    mockAskAfterJoin.mockResolvedValue(undefined);
+    mockRouterPush.mockReset();
     webPlayer.player_generation = 0;
+    webPlayer.player_id = "web-player";
+    webPlayer.tabMode = WebPlayerMode.SENDSPIN_ONLY;
+    isGuestSession.value = false;
     mockResolveMusicQuizDefinition.mockReset();
     mockToastError.mockReset();
     mockToastSuccess.mockReset();
@@ -243,6 +298,9 @@ describe("MusicQuizPlayerView routing", () => {
       info: ref(null),
       state: ref(playerState),
       playerId: ref("player-id"),
+      // Already past the landing, matching a returning player who saw it
+      // earlier this session, unless a test says otherwise.
+      landingSeen: ref(true),
       gameRemoved: ref(false),
       busy: ref(false),
       loading: ref(false),
@@ -250,6 +308,7 @@ describe("MusicQuizPlayerView routing", () => {
       join: vi.fn(),
       submitAnswer: vi.fn(),
       ready: vi.fn(),
+      markLandingSeen: vi.fn(),
     });
   });
 
@@ -257,7 +316,7 @@ describe("MusicQuizPlayerView routing", () => {
     ["legacy", triviaState],
     ["disabled", { ...triviaState, play_reveal_audio: false }],
   ])(
-    "never initializes ListenIn or lyrics for %s Trivia state",
+    "never shows the listen control or fetches lyrics for %s Trivia state",
     (_case, state) => {
       mockResolveMusicQuizDefinition.mockReturnValue(
         createDefinition(triviaListenInCapability),
@@ -266,6 +325,7 @@ describe("MusicQuizPlayerView routing", () => {
         info: ref(null),
         state: ref(state),
         playerId: ref("player-id"),
+        landingSeen: ref(true),
         gameRemoved: ref(false),
         busy: ref(false),
         loading: ref(false),
@@ -273,20 +333,22 @@ describe("MusicQuizPlayerView routing", () => {
         join: vi.fn(),
         submitAnswer: vi.fn(),
         ready: vi.fn(),
+        markLandingSeen: vi.fn(),
       });
 
       const wrapper = mountView();
 
       expect(mockGameAdapterSetup).toHaveBeenCalledOnce();
-      expect(mockListenInSetup).not.toHaveBeenCalled();
-      expect(wrapper.find('[data-testid="listen-in"]').exists()).toBe(false);
-      expect(wrapper.text()).not.toContain("providers.music_quiz.mode_venue");
+      expect(mockListenControlSetup).not.toHaveBeenCalled();
+      expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(
+        false,
+      );
       expect(mockGetTrackLyrics).not.toHaveBeenCalled();
       wrapper.unmount();
     },
   );
 
-  it("initializes ListenIn for reveal-audio Trivia during answering", () => {
+  it("keeps the listen control in the joined game view for reveal-audio Trivia", () => {
     mockResolveMusicQuizDefinition.mockReturnValue(
       createDefinition(triviaListenInCapability),
     );
@@ -294,6 +356,7 @@ describe("MusicQuizPlayerView routing", () => {
       info: ref(null),
       state: ref({ ...triviaState, play_reveal_audio: true }),
       playerId: ref("player-id"),
+      landingSeen: ref(true),
       gameRemoved: ref(false),
       busy: ref(false),
       loading: ref(false),
@@ -301,19 +364,23 @@ describe("MusicQuizPlayerView routing", () => {
       join: vi.fn(),
       submitAnswer: vi.fn(),
       ready: vi.fn(),
+      markLandingSeen: vi.fn(),
     });
 
     const wrapper = mountView();
 
+    // The headphones toggle stays in the top bar on every in-game screen.
     expect(mockGameAdapterSetup).toHaveBeenCalledOnce();
-    expect(mockListenInSetup).toHaveBeenCalledOnce();
-    expect(wrapper.find('[data-testid="listen-in"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain("providers.music_quiz.mode_venue");
+    expect(mockListenControlSetup).toHaveBeenCalledOnce();
+    expect(mockListenControlSetup).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "venue" }),
+    );
+    expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(true);
     expect(mockGetTrackLyrics).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 
-  it("allows reveal-audio Trivia ListenIn to be armed in the lobby", () => {
+  it("shows the reveal-audio Trivia listen control on the rejoin landing while still in the lobby", () => {
     mockResolveMusicQuizDefinition.mockReturnValue(
       createDefinition(triviaListenInCapability),
     );
@@ -326,6 +393,7 @@ describe("MusicQuizPlayerView routing", () => {
         current_round: null,
       }),
       playerId: ref("player-id"),
+      landingSeen: ref(false),
       gameRemoved: ref(false),
       busy: ref(false),
       loading: ref(false),
@@ -333,23 +401,95 @@ describe("MusicQuizPlayerView routing", () => {
       join: vi.fn(),
       submitAnswer: vi.fn(),
       ready: vi.fn(),
+      markLandingSeen: vi.fn(),
     });
 
     const wrapper = mountView();
 
-    expect(mockListenInSetup).toHaveBeenCalledOnce();
-    expect(wrapper.find('[data-testid="listen-in"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain("providers.music_quiz.mode_venue");
+    expect(mockListenControlSetup).toHaveBeenCalledOnce();
+    expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(true);
+    expect(
+      wrapper.find('[data-testid="music-quiz-landing-continue"]').exists(),
+    ).toBe(true);
     wrapper.unmount();
   });
 
-  it("keeps ListenIn enabled for Guess the Song", () => {
+  it("shows the listen control on the rejoin landing for Guess the Song", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      info: ref(null),
+      state: ref(playerState),
+      playerId: ref("player-id"),
+      landingSeen: ref(false),
+      gameRemoved: ref(false),
+      busy: ref(false),
+      loading: ref(false),
+      currentRound: ref(currentRound),
+      join: vi.fn(),
+      submitAnswer: vi.fn(),
+      ready: vi.fn(),
+      markLandingSeen: vi.fn(),
+    });
+
+    const wrapper = mountView();
+
+    expect(mockListenControlSetup).toHaveBeenCalledOnce();
+    expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("keeps the listen control in the joined game view for Guess the Song", () => {
     mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
 
     const wrapper = mountView();
 
-    expect(mockListenInSetup).toHaveBeenCalledOnce();
-    expect(wrapper.find('[data-testid="listen-in"]').exists()).toBe(true);
+    expect(mockGameAdapterSetup).toHaveBeenCalledOnce();
+    expect(mockListenControlSetup).toHaveBeenCalledOnce();
+    expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it.each([
+    ["remote", WebPlayerMode.SENDSPIN_ONLY, "web-player", true],
+    ["venue", WebPlayerMode.SENDSPIN_ONLY, "web-player", false],
+    // another tab plays the audio
+    ["remote", WebPlayerMode.CONTROLS_ONLY, "web-player", false],
+    ["remote", WebPlayerMode.SENDSPIN_ONLY, null, false],
+  ])(
+    "shows the volume control in a %s game with tab mode %s and web player %s: %s",
+    (mode, tabMode, webPlayerId, expected) => {
+      mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+      mockUseMusicQuizPlayer.mockReturnValue({
+        ...mockUseMusicQuizPlayer(),
+        state: ref({ ...playerState, mode }),
+      });
+      webPlayer.tabMode = tabMode;
+      webPlayer.player_id = webPlayerId;
+
+      const wrapper = mountView();
+
+      expect(wrapper.find('[data-testid="music-quiz-volume"]').exists()).toBe(
+        expected,
+      );
+      wrapper.unmount();
+    },
+  );
+
+  it("puts the volume control in the top bar with the headphones toggle", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      ...mockUseMusicQuizPlayer(),
+      state: ref({ ...playerState, mode: "remote" }),
+    });
+
+    const wrapper = mountView();
+
+    expect(
+      wrapper
+        .get('[data-testid="listen-control"]')
+        .find('[data-testid="music-quiz-volume"]')
+        .exists(),
+    ).toBe(true);
     wrapper.unmount();
   });
 
@@ -369,33 +509,7 @@ describe("MusicQuizPlayerView routing", () => {
     wrapper.unmount();
   });
 
-  it("requires a Join-primed session before Remote auto-listen", () => {
-    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
-    mockUseMusicQuizPlayer.mockReturnValue({
-      info: ref(null),
-      state: ref({ ...playerState, mode: "remote" }),
-      playerId: ref("player-id"),
-      gameRemoved: ref(false),
-      busy: ref(false),
-      loading: ref(false),
-      currentRound: ref(currentRound),
-      join: vi.fn(),
-      submitAnswer: vi.fn(),
-      ready: vi.fn(),
-    });
-
-    const wrapper = mountView();
-
-    expect(mockListenInSetup).toHaveBeenCalledWith(
-      expect.objectContaining({
-        autoEnable: false,
-        mode: "remote",
-      }),
-    );
-    wrapper.unmount();
-  });
-
-  it("hides round progress for a joined player in the lobby", () => {
+  it("tells a joined player in the lobby they're in, without a session header", () => {
     mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
     mockUseMusicQuizPlayer.mockReturnValue({
       info: ref(null),
@@ -405,7 +519,238 @@ describe("MusicQuizPlayerView routing", () => {
         current_round: null,
       }),
       playerId: ref("player-id"),
+      landingSeen: ref(true),
       gameRemoved: ref(false),
+      busy: ref(false),
+      loading: ref(false),
+      currentRound: ref(null),
+      join: vi.fn(),
+      submitAnswer: vi.fn(),
+      ready: vi.fn(),
+      markLandingSeen: vi.fn(),
+    });
+
+    const wrapper = mountView();
+
+    expect(wrapper.find('[data-testid="music-quiz-youre-in"]').exists()).toBe(
+      true,
+    );
+    expect(wrapper.findComponent(MusicQuizSessionHeader).exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("shows an active round without a session header", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+
+    const wrapper = mountView();
+
+    expect(wrapper.find('[data-testid="game-adapter"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="answer-adapter"]').exists()).toBe(true);
+    expect(wrapper.findComponent(MusicQuizSessionHeader).exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("keeps one polite round status line mounted from the lobby to the finished game", async () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    const state = ref<Record<string, unknown>>({
+      ...playerState,
+      phase: "lobby",
+      round_count: 3,
+      current_round: null,
+    });
+    const activeRound = ref<typeof currentRound | null>(null);
+    mockUseMusicQuizPlayer.mockReturnValue({
+      ...mockUseMusicQuizPlayer(),
+      state,
+      currentRound: activeRound,
+    });
+
+    const wrapper = mountView();
+    const status = wrapper.get('[data-testid="music-quiz-round-status"]');
+
+    expect(status.attributes()).toMatchObject({
+      role: "status",
+      "aria-live": "polite",
+      "aria-atomic": "true",
+    });
+    expect(status.classes()).toContain("sr-only");
+    expect(status.text()).toBe("phase:lobby");
+
+    const secondRound = { ...currentRound, round_index: 1 };
+    state.value = {
+      ...state.value,
+      phase: "answering",
+      current_round: secondRound,
+    };
+    activeRound.value = secondRound;
+    await nextTick();
+
+    expect(status.classes()).not.toContain("sr-only");
+    expect(status.text()).toBe(
+      "providers.music_quiz.round_label 2/3 · phase:answering",
+    );
+
+    state.value = { ...state.value, phase: "finished", current_round: null };
+    activeRound.value = null;
+    await nextTick();
+
+    expect(wrapper.get('[data-testid="music-quiz-round-status"]').element).toBe(
+      status.element,
+    );
+    expect(status.text()).toBe(
+      "providers.music_quiz.round_label 3/3 · phase:finished",
+    );
+    wrapper.unmount();
+  });
+
+  it.each([
+    { hasWinner: true, celebrations: 1 },
+    { hasWinner: false, celebrations: 0 },
+  ])(
+    "celebrates the finale only when someone scored (winner: $hasWinner)",
+    async ({ hasWinner, celebrations }) => {
+      mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+      mockHasMusicQuizWinner.mockReturnValue(hasWinner);
+      const state = ref<Record<string, unknown>>({
+        ...playerState,
+        phase: "lobby",
+        current_round: null,
+      });
+      mockUseMusicQuizPlayer.mockReturnValue({
+        ...mockUseMusicQuizPlayer(),
+        state,
+        currentRound: ref(null),
+      });
+
+      const wrapper = mountView();
+      state.value = { ...state.value, phase: "finished" };
+      await nextTick();
+
+      expect(mockCelebrate).toHaveBeenCalledTimes(celebrations);
+      wrapper.unmount();
+    },
+  );
+
+  it("announces the round result in the status line, not in the banner", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      ...mockUseMusicQuizPlayer(),
+      state: ref({
+        ...playerState,
+        you: {
+          ...playerState.you,
+          answer: {
+            suggestion_id: "one",
+            answered_at: 1,
+            correct: true,
+            points: 100,
+          },
+        },
+      }),
+    });
+
+    const wrapper = mountView();
+    const status = wrapper.get('[data-testid="music-quiz-round-status"]');
+    const banner = wrapper.getComponent(MusicQuizRoundResultBanner);
+
+    expect(status.text()).toBe(
+      "providers.music_quiz.round_label 1/1 · phase:reveal providers.music_quiz.correct providers.music_quiz.result_points",
+    );
+    expect(banner.attributes("role")).toBeUndefined();
+    expect(banner.find('[role="status"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("keeps the round result out of the status line for a player who joined mid-round", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      ...mockUseMusicQuizPlayer(),
+      state: ref({
+        ...playerState,
+        you: { ...playerState.you, active_from_round: 1 },
+      }),
+    });
+
+    const wrapper = mountView();
+
+    expect(wrapper.get('[data-testid="music-quiz-round-status"]').text()).toBe(
+      "providers.music_quiz.round_label 1/1 · phase:reveal",
+    );
+    wrapper.unmount();
+  });
+
+  it("names the game in a single visually hidden h1 on the game screen", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+
+    const wrapper = mountView();
+    const headings = wrapper.findAll("h1");
+
+    expect(headings).toHaveLength(1);
+    expect(headings[0]!.text()).toBe("Quiz");
+    expect(headings[0]!.classes()).toContain("sr-only");
+    wrapper.unmount();
+  });
+
+  it.each([
+    {
+      name: "game ended",
+      gameRemoved: true,
+      unsupported: false,
+      loading: false,
+    },
+    {
+      name: "unsupported game",
+      gameRemoved: false,
+      unsupported: true,
+      loading: false,
+    },
+    { name: "loading", gameRemoved: false, unsupported: false, loading: true },
+    { name: "no quiz", gameRemoved: false, unsupported: false, loading: false },
+  ])(
+    "keeps one visually hidden h1 when $name",
+    ({ gameRemoved, unsupported, loading }) => {
+      mockResolveMusicQuizDefinition.mockReturnValue(
+        unsupported ? undefined : createDefinition(true),
+      );
+      mockUseMusicQuizPlayer.mockReturnValue({
+        info: ref(
+          unsupported
+            ? { quiz_type: "unknown", answer_type: "unknown", phase: "lobby" }
+            : // the ended game's join info can linger and would show the landing
+              gameRemoved
+              ? playerState
+              : null,
+        ),
+        state: ref(null),
+        playerId: ref(null),
+        gameRemoved: ref(gameRemoved),
+        busy: ref(false),
+        loading: ref(loading),
+        currentRound: ref(null),
+        join: vi.fn(),
+        submitAnswer: vi.fn(),
+        ready: vi.fn(),
+      });
+
+      const wrapper = mountView();
+      const headings = wrapper.findAll("h1");
+
+      expect(headings).toHaveLength(1);
+      expect(headings[0]!.classes()).toContain("sr-only");
+      wrapper.unmount();
+    },
+  );
+
+  it.each([
+    { name: "game ended", gameRemoved: true },
+    { name: "no quiz", gameRemoved: false },
+  ])("titles the $name card with an h2", ({ gameRemoved }) => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      info: ref(gameRemoved ? playerState : null),
+      state: ref(null),
+      playerId: ref(null),
+      gameRemoved: ref(gameRemoved),
       busy: ref(false),
       loading: ref(false),
       currentRound: ref(null),
@@ -416,100 +761,17 @@ describe("MusicQuizPlayerView routing", () => {
 
     const wrapper = mountView();
 
-    expect(
-      wrapper
-        .get('[data-testid="music-quiz-session-header"]')
-        .attributes("data-round-label"),
-    ).toBe("");
+    expect(wrapper.get('[data-slot="card-title"]').element.tagName).toBe("H2");
     wrapper.unmount();
   });
 
-  it("keeps round progress for an active joined player", () => {
-    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
-
-    const wrapper = mountView();
-
-    expect(
-      wrapper
-        .get('[data-testid="music-quiz-session-header"]')
-        .attributes("data-round-label"),
-    ).toBe("providers.music_quiz.round_label 1/1");
-    wrapper.unmount();
-  });
-
-  it.each([
-    ["correct", true],
-    ["incorrect", false],
-  ] as const)(
-    "shows a toast for %s answers when the result is revealed",
-    async (_result, correct) => {
-      const points = correct ? 7 : 0;
-      mockGetMusicQuizRoundScore.mockReturnValue(points);
-      const state = ref({
-        ...playerState,
-        phase: "answering" as "answering" | "reveal",
-        you: {
-          ...playerState.you,
-          answer: {
-            suggestion_id: "one",
-            answered_at: 1,
-            correct: undefined as boolean | undefined,
-            points: undefined as number | undefined,
-          },
-        },
-      });
-      mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
-      mockUseMusicQuizPlayer.mockReturnValue({
-        info: ref(null),
-        state,
-        playerId: ref("player-id"),
-        gameRemoved: ref(false),
-        busy: ref(false),
-        loading: ref(false),
-        currentRound: ref(currentRound),
-        join: vi.fn(),
-        submitAnswer: vi.fn(),
-        ready: vi.fn(),
-      });
-      const wrapper = mountView();
-
-      state.value = {
-        ...state.value,
-        phase: "reveal",
-        you: {
-          ...state.value.you,
-          answer: {
-            ...state.value.you.answer,
-            correct,
-            points,
-          },
-        },
-      };
-      await nextTick();
-
-      const expectedToast = correct ? mockToastSuccess : mockToastError;
-      expect(expectedToast).toHaveBeenCalledOnce();
-      expect(expectedToast).toHaveBeenCalledWith(
-        `${
-          correct
-            ? "providers.music_quiz.correct"
-            : "providers.music_quiz.incorrect"
-        } +${points}`,
-      );
-
-      state.value = { ...state.value };
-      await nextTick();
-      expect(expectedToast).toHaveBeenCalledOnce();
-      wrapper.unmount();
-    },
-  );
-
-  it("enables Music Timeline ListenIn without fetching lyrics", () => {
+  it("enables the Music Timeline listen control on the rejoin landing without fetching lyrics", () => {
     mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
     mockUseMusicQuizPlayer.mockReturnValue({
       info: ref(null),
       state: ref(musicTimelineState),
       playerId: ref("player-id"),
+      landingSeen: ref(false),
       gameRemoved: ref(false),
       busy: ref(false),
       loading: ref(false),
@@ -517,17 +779,253 @@ describe("MusicQuizPlayerView routing", () => {
       join: vi.fn(),
       submitAnswer: vi.fn(),
       ready: vi.fn(),
+      markLandingSeen: vi.fn(),
     });
 
     const wrapper = mountView();
 
-    expect(mockListenInSetup).toHaveBeenCalledOnce();
-    expect(wrapper.find('[data-testid="listen-in"]').exists()).toBe(true);
+    expect(mockListenControlSetup).toHaveBeenCalledOnce();
+    expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(true);
     expect(mockGetTrackLyrics).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 
-  it("hides the mode label before joining Trivia", () => {
+  it("passes a single answer result to the round result banner during a multiple-choice reveal", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      info: ref(null),
+      state: ref({
+        ...playerState,
+        phase: "reveal",
+        you: {
+          ...playerState.you,
+          answer: {
+            suggestion_id: "one",
+            answered_at: 1,
+            correct: false,
+            points: 0,
+          },
+        },
+      }),
+      playerId: ref("player-id"),
+      landingSeen: ref(true),
+      gameRemoved: ref(false),
+      busy: ref(false),
+      loading: ref(false),
+      currentRound: ref(currentRound),
+      join: vi.fn(),
+      submitAnswer: vi.fn(),
+      ready: vi.fn(),
+      markLandingSeen: vi.fn(),
+    });
+
+    const wrapper = mountView();
+    const banner = wrapper.getComponent(MusicQuizRoundResultBanner);
+
+    expect(banner.props("results")).toEqual([
+      {
+        key: "answer",
+        label: "providers.music_quiz.round_result_answer",
+        correct: false,
+        points: 0,
+      },
+    ]);
+    expect(banner.props("answered")).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("tells the round result banner when the player didn't answer", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+
+    const wrapper = mountView();
+    const banner = wrapper.getComponent(MusicQuizRoundResultBanner);
+
+    expect(banner.props("results")).toEqual([]);
+    expect(banner.props("answered")).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("passes the placement and bonus results to the round result banner during timeline reveal", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      info: ref(null),
+      state: ref({
+        ...musicTimelineState,
+        phase: "reveal",
+        you: {
+          ...musicTimelineState.you,
+          answer: {
+            previous_entry_id: null,
+            next_entry_id: "anchor",
+            answered_at: 1,
+            bonuses: [],
+            finished: true,
+            correct: true,
+            points: 10,
+            bonus_results: [
+              { bonus_type: "artist", correct: false, points: 0 },
+            ],
+          },
+        },
+      }),
+      playerId: ref("player-id"),
+      landingSeen: ref(true),
+      gameRemoved: ref(false),
+      busy: ref(false),
+      loading: ref(false),
+      currentRound: ref(musicTimelineRound),
+      join: vi.fn(),
+      submitAnswer: vi.fn(),
+      ready: vi.fn(),
+      markLandingSeen: vi.fn(),
+    });
+
+    const wrapper = mountView();
+    const banner = wrapper.getComponent(MusicQuizRoundResultBanner);
+
+    expect(banner.props("results")).toEqual([
+      {
+        key: "placement",
+        label: "providers.music_quiz.timeline_result_placement",
+        correct: true,
+        points: 10,
+      },
+      {
+        key: "artist",
+        label: "providers.music_quiz.timeline_artist_bonus",
+        correct: false,
+        points: 0,
+      },
+    ]);
+    expect(banner.props("answered")).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("passes the title, first-guess and artist bonus results to the round result banner during title reveal", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      info: ref(null),
+      state: ref({
+        ...playerState,
+        quiz_type: "title_reveal",
+        answer_type: "hint_text",
+        phase: "reveal",
+        you: {
+          ...playerState.you,
+          guesses: [{ text: "Hey Jude", correct: true, close: false }],
+          attempts_left: 29,
+          solved: true,
+          solution: "Hey Jude",
+          points: 1300,
+          title_points: 850,
+          first_bonus: 200,
+          artist_bonus: {
+            done: true,
+            guess: "beatles",
+            correct: true,
+            points: 250,
+            artist: "The Beatles",
+          },
+        },
+      }),
+      playerId: ref("player-id"),
+      landingSeen: ref(true),
+      gameRemoved: ref(false),
+      busy: ref(false),
+      loading: ref(false),
+      currentRound: ref(musicTimelineRound),
+      join: vi.fn(),
+      submitAnswer: vi.fn(),
+      ready: vi.fn(),
+      markLandingSeen: vi.fn(),
+    });
+
+    const wrapper = mountView();
+
+    const banner = wrapper.findComponent(MusicQuizRoundResultBanner);
+    expect(banner.props("results")).toEqual([
+      {
+        key: "answer",
+        label: "providers.music_quiz.round_result_answer",
+        correct: true,
+        points: 850,
+      },
+      {
+        key: "first",
+        label: "providers.music_quiz.title_reveal_first_bonus_result",
+        correct: true,
+        points: 200,
+      },
+      {
+        key: "artist",
+        label: "providers.music_quiz.timeline_artist_bonus",
+        correct: true,
+        points: 250,
+      },
+    ]);
+    expect(banner.props("answered")).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("passes no round results during title reveal to a player who joined mid-round", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      info: ref(null),
+      state: ref({
+        ...playerState,
+        quiz_type: "title_reveal",
+        answer_type: "hint_text",
+        phase: "reveal",
+        you: {
+          ...playerState.you,
+          active_from_round: 1,
+          guesses: [],
+          attempts_left: 30,
+          solved: false,
+        },
+      }),
+      playerId: ref("player-id"),
+      landingSeen: ref(true),
+      gameRemoved: ref(false),
+      busy: ref(false),
+      loading: ref(false),
+      currentRound: ref(musicTimelineRound),
+      join: vi.fn(),
+      submitAnswer: vi.fn(),
+      ready: vi.fn(),
+      markLandingSeen: vi.fn(),
+    });
+
+    const wrapper = mountView();
+
+    expect(wrapper.findComponent(MusicQuizRoundResultBanner).exists()).toBe(
+      false,
+    );
+    wrapper.unmount();
+  });
+
+  it("tells the round result banner when a Title Reveal player made no guess", () => {
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      ...mockUseMusicQuizPlayer(),
+      state: ref({
+        ...playerState,
+        quiz_type: "title_reveal",
+        answer_type: "hint_text",
+        phase: "reveal",
+        you: { ...playerState.you, guesses: [], solved: false },
+      }),
+    });
+
+    const wrapper = mountView();
+
+    expect(
+      wrapper.findComponent(MusicQuizRoundResultBanner).props("answered"),
+    ).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("offers no listen control before joining Trivia without reveal audio", () => {
     mockResolveMusicQuizDefinition.mockReturnValue(
       createDefinition(triviaListenInCapability),
     );
@@ -556,11 +1054,13 @@ describe("MusicQuizPlayerView routing", () => {
 
     const wrapper = mountView();
 
-    expect(wrapper.text()).not.toContain("providers.music_quiz.mode_venue");
+    expect(wrapper.findComponent(MusicQuizJoinForm).exists()).toBe(true);
+    expect(mockListenControlSetup).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
-  it("shows the mode label before joining reveal-audio Trivia", () => {
+  it("offers the listen control on the landing before joining reveal-audio Trivia", () => {
     mockResolveMusicQuizDefinition.mockReturnValue(
       createDefinition(triviaListenInCapability),
     );
@@ -589,8 +1089,11 @@ describe("MusicQuizPlayerView routing", () => {
 
     const wrapper = mountView();
 
-    expect(wrapper.text()).toContain("providers.music_quiz.mode_venue");
-    expect(mockListenInSetup).not.toHaveBeenCalled();
+    expect(mockListenControlSetup).toHaveBeenCalledOnce();
+    expect(mockListenControlSetup).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "venue" }),
+    );
+    expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(true);
     wrapper.unmount();
   });
 
@@ -626,7 +1129,7 @@ describe("MusicQuizPlayerView routing", () => {
     wrapper.unmount();
   });
 
-  it("unlocks guest audio from the Join gesture", async () => {
+  it("primes audio, dismisses the landing, and asks to listen after a Remote join", async () => {
     const info = ref({
       quiz_type: "guess_the_song",
       answer_type: "multiple_choice",
@@ -639,6 +1142,8 @@ describe("MusicQuizPlayerView routing", () => {
     const state = ref<typeof playerState | null>(null);
     const playerId = ref<string | null>(null);
     const activeRound = ref<typeof currentRound | null>(null);
+    const landingSeen = ref(false);
+    const markLandingSeen = vi.fn();
     const join = vi.fn(async () => {
       state.value = { ...playerState, mode: "remote" };
       playerId.value = "player-id";
@@ -650,6 +1155,7 @@ describe("MusicQuizPlayerView routing", () => {
       state,
       playerId,
       rememberedName: ref(""),
+      landingSeen,
       gameRemoved: ref(false),
       busy: ref(false),
       loading: ref(false),
@@ -657,6 +1163,7 @@ describe("MusicQuizPlayerView routing", () => {
       join,
       submitAnswer: vi.fn(),
       ready: vi.fn(),
+      markLandingSeen,
     });
     const wrapper = mountView();
 
@@ -665,21 +1172,61 @@ describe("MusicQuizPlayerView routing", () => {
 
     expect(mockPrimeAudio).toHaveBeenCalledOnce();
     expect(join).toHaveBeenCalledWith("Guest");
-    expect(mockListenInSetup).toHaveBeenCalledWith(
-      expect.objectContaining({
-        autoEnable: true,
-        mode: "remote",
-      }),
+    expect(mockListenControlSetup).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "remote" }),
     );
-
-    webPlayer.player_generation++;
-    await nextTick();
-    expect(
-      wrapper.findComponent({ name: "ListenIn" }).props("autoEnable"),
-    ).toBe(false);
+    expect(markLandingSeen).toHaveBeenCalledOnce();
+    // The control asks "Play the music on this phone?" for this player.
+    expect(mockAskAfterJoin).toHaveBeenCalledOnce();
+    expect(mockAskAfterJoin).toHaveBeenCalledWith("player-id");
   });
 
-  it("keeps venue listen-in opt-in when joining", async () => {
+  it("does not ask to listen or dismiss the landing when a Remote join fails", async () => {
+    const info = ref({
+      quiz_type: "guess_the_song",
+      answer_type: "multiple_choice",
+      phase: "lobby",
+      name: "Quiz",
+      player_count: 0,
+      round_count: 5,
+      mode: "remote",
+    });
+    const markLandingSeen = vi.fn();
+    const join = vi.fn(async () => {
+      // The composable leaves playerId null on a failed join.
+    });
+    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+    mockUseMusicQuizPlayer.mockReturnValue({
+      info,
+      state: ref(null),
+      playerId: ref<string | null>(null),
+      rememberedName: ref(""),
+      landingSeen: ref(false),
+      gameRemoved: ref(false),
+      busy: ref(false),
+      loading: ref(false),
+      currentRound: ref(null),
+      join,
+      submitAnswer: vi.fn(),
+      ready: vi.fn(),
+      markLandingSeen,
+    });
+    const wrapper = mountView();
+
+    wrapper.getComponent(MusicQuizJoinForm).vm.$emit("join", "Guest");
+    await flushPromises();
+
+    // Priming still happens on the click gesture itself, before the join
+    // outcome is known.
+    expect(mockPrimeAudio).toHaveBeenCalledOnce();
+    expect(join).toHaveBeenCalledWith("Guest");
+    expect(mockAskAfterJoin).not.toHaveBeenCalled();
+    expect(markLandingSeen).not.toHaveBeenCalled();
+    // The landing (join form) stays up for a retry.
+    expect(wrapper.findComponent(MusicQuizJoinForm).exists()).toBe(true);
+  });
+
+  it("primes audio and hands a Venue join to the listen control too, which decides by mode", async () => {
     const info = ref({
       quiz_type: "guess_the_song",
       answer_type: "multiple_choice",
@@ -692,6 +1239,7 @@ describe("MusicQuizPlayerView routing", () => {
     const state = ref<typeof playerState | null>(null);
     const playerId = ref<string | null>(null);
     const activeRound = ref<typeof currentRound | null>(null);
+    const markLandingSeen = vi.fn();
     const join = vi.fn(async () => {
       state.value = { ...playerState, mode: "venue" };
       playerId.value = "player-id";
@@ -703,6 +1251,7 @@ describe("MusicQuizPlayerView routing", () => {
       state,
       playerId,
       rememberedName: ref(""),
+      landingSeen: ref(false),
       gameRemoved: ref(false),
       busy: ref(false),
       loading: ref(false),
@@ -710,6 +1259,7 @@ describe("MusicQuizPlayerView routing", () => {
       join,
       submitAnswer: vi.fn(),
       ready: vi.fn(),
+      markLandingSeen,
     });
     const wrapper = mountView();
 
@@ -717,58 +1267,13 @@ describe("MusicQuizPlayerView routing", () => {
     await flushPromises();
 
     expect(mockPrimeAudio).toHaveBeenCalledOnce();
-    expect(mockListenInSetup).toHaveBeenCalledWith(
-      expect.objectContaining({
-        autoEnable: false,
-        mode: "venue",
-      }),
+    expect(mockListenControlSetup).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "venue" }),
     );
-  });
-
-  it("keeps Tap available when Join cannot prime audio yet", async () => {
-    mockPrimeAudio.mockReturnValue(false);
-    const info = ref({
-      quiz_type: "guess_the_song",
-      answer_type: "multiple_choice",
-      phase: "lobby",
-      name: "Quiz",
-      player_count: 0,
-      round_count: 5,
-      mode: "remote",
-    });
-    const state = ref<typeof playerState | null>(null);
-    const playerId = ref<string | null>(null);
-    const activeRound = ref<typeof currentRound | null>(null);
-    const join = vi.fn(async () => {
-      state.value = { ...playerState, mode: "remote" };
-      playerId.value = "player-id";
-      activeRound.value = currentRound;
-    });
-    mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
-    mockUseMusicQuizPlayer.mockReturnValue({
-      info,
-      state,
-      playerId,
-      rememberedName: ref(""),
-      gameRemoved: ref(false),
-      busy: ref(false),
-      loading: ref(false),
-      currentRound: activeRound,
-      join,
-      submitAnswer: vi.fn(),
-      ready: vi.fn(),
-    });
-    const wrapper = mountView();
-
-    wrapper.getComponent(MusicQuizJoinForm).vm.$emit("join", "Guest");
-    await flushPromises();
-
-    expect(mockListenInSetup).toHaveBeenCalledWith(
-      expect.objectContaining({
-        autoEnable: false,
-        mode: "remote",
-      }),
-    );
+    // The view doesn't gate on mode; the control only asks in Remote games.
+    expect(mockAskAfterJoin).toHaveBeenCalledOnce();
+    expect(mockAskAfterJoin).toHaveBeenCalledWith("player-id");
+    expect(markLandingSeen).toHaveBeenCalledOnce();
   });
 
   it("shows unjoined guests the server replay countdown", () => {
@@ -806,7 +1311,7 @@ describe("MusicQuizPlayerView routing", () => {
     wrapper.unmount();
   });
 
-  it("keeps the mode label before joining audio games", () => {
+  it("offers the listen control before joining audio games", () => {
     mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
     mockUseMusicQuizPlayer.mockReturnValue({
       info: ref({
@@ -831,7 +1336,12 @@ describe("MusicQuizPlayerView routing", () => {
 
     const wrapper = mountView();
 
-    expect(wrapper.text()).toContain("providers.music_quiz.mode_venue");
+    expect(wrapper.findComponent(MusicQuizJoinForm).exists()).toBe(true);
+    expect(mockListenControlSetup).toHaveBeenCalledOnce();
+    expect(mockListenControlSetup).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "venue" }),
+    );
+    expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(true);
     wrapper.unmount();
   });
 
@@ -844,7 +1354,7 @@ describe("MusicQuizPlayerView routing", () => {
       true,
     );
     expect(mockGameAdapterSetup).not.toHaveBeenCalled();
-    expect(mockListenInSetup).not.toHaveBeenCalled();
+    expect(mockListenControlSetup).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 
@@ -906,6 +1416,283 @@ describe("MusicQuizPlayerView routing", () => {
     ).toBe("true");
     endedWrapper.unmount();
   });
+
+  it.each([
+    ["waiting", false],
+    ["ended", true],
+  ])(
+    "lets a regular user return to the host panel when %s",
+    async (_, ended) => {
+      mockUseMusicQuizPlayer.mockReturnValue({
+        info: ref(null),
+        state: ref(null),
+        playerId: ref(null),
+        gameRemoved: ref(ended),
+        busy: ref(false),
+        loading: ref(false),
+        currentRound: ref(null),
+        join: vi.fn(),
+        submitAnswer: vi.fn(),
+        ready: vi.fn(),
+      });
+
+      const wrapper = mountView();
+      const returnButton = wrapper.get('[data-testid="return-to-host-panel"]');
+      expect(returnButton.text()).toContain("Return to host panel");
+
+      await returnButton.trigger("click");
+
+      expect(mockRouterPush).toHaveBeenCalledWith({ name: "music-quiz" });
+      wrapper.unmount();
+    },
+  );
+
+  it.each([
+    ["waiting", false],
+    ["ended", true],
+  ])("keeps the host panel action hidden for guests when %s", (_, ended) => {
+    isGuestSession.value = true;
+    mockUseMusicQuizPlayer.mockReturnValue({
+      info: ref(null),
+      state: ref(null),
+      playerId: ref(null),
+      gameRemoved: ref(ended),
+      busy: ref(false),
+      loading: ref(false),
+      currentRound: ref(null),
+      join: vi.fn(),
+      submitAnswer: vi.fn(),
+      ready: vi.fn(),
+    });
+
+    const wrapper = mountView();
+
+    expect(wrapper.find('[data-testid="return-to-host-panel"]').exists()).toBe(
+      false,
+    );
+    wrapper.unmount();
+  });
+
+  describe("landing screen", () => {
+    it("shows the how-to-play explanation and join form for a new player", () => {
+      mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+      mockUseMusicQuizPlayer.mockReturnValue({
+        info: ref({
+          quiz_type: "guess_the_song",
+          answer_type: "multiple_choice",
+          phase: "lobby",
+          name: "Quiz",
+          player_count: 0,
+          round_count: 5,
+          mode: "venue",
+        }),
+        state: ref(null),
+        playerId: ref(null),
+        rememberedName: ref(""),
+        gameRemoved: ref(false),
+        busy: ref(false),
+        loading: ref(false),
+        currentRound: ref(null),
+        join: vi.fn(),
+        submitAnswer: vi.fn(),
+        ready: vi.fn(),
+        markLandingSeen: vi.fn(),
+      });
+
+      const wrapper = mountView();
+
+      // The game is named once, inside the landing card: the game's name as
+      // the title, with the game type small above it.
+      expect(
+        wrapper.get('[data-testid="music-quiz-landing-title"]').text(),
+      ).toBe("Quiz");
+      expect(wrapper.findAll("h1")).toHaveLength(1);
+      expect(wrapper.get("h1").attributes("data-testid")).toBe(
+        "music-quiz-landing-title",
+      );
+      expect(
+        wrapper.text().split("providers.music_quiz.game_type_guess_the_song")
+          .length - 1,
+      ).toBe(1);
+      expect(wrapper.text()).toContain(
+        "providers.music_quiz.how_to_play_guess_the_song_description",
+      );
+      expect(wrapper.findComponent(MusicQuizSessionHeader).exists()).toBe(
+        false,
+      );
+      expect(wrapper.findComponent(MusicQuizJoinForm).exists()).toBe(true);
+      expect(
+        wrapper.find('[data-testid="music-quiz-landing-continue"]').exists(),
+      ).toBe(false);
+      expect(mockGameAdapterSetup).not.toHaveBeenCalled();
+      wrapper.unmount();
+    });
+
+    it("shows the game view once joined, with the landing gone", async () => {
+      const info = ref({
+        quiz_type: "guess_the_song",
+        answer_type: "multiple_choice",
+        phase: "lobby",
+        name: "Quiz",
+        player_count: 0,
+        round_count: 5,
+        mode: "venue",
+      });
+      const state = ref<typeof playerState | null>(null);
+      const playerId = ref<string | null>(null);
+      const activeRound = ref<typeof currentRound | null>(null);
+      const landingSeen = ref(false);
+      const join = vi.fn(async () => {
+        state.value = playerState;
+        playerId.value = "player-id";
+        activeRound.value = currentRound;
+      });
+      mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+      mockUseMusicQuizPlayer.mockReturnValue({
+        info,
+        state,
+        playerId,
+        rememberedName: ref(""),
+        landingSeen,
+        gameRemoved: ref(false),
+        busy: ref(false),
+        loading: ref(false),
+        currentRound: activeRound,
+        join,
+        submitAnswer: vi.fn(),
+        ready: vi.fn(),
+        // markLandingSeen mirrors the composable closely enough to drive the
+        // template: it flips the same landingSeen ref the view reads from.
+        markLandingSeen: vi.fn(() => {
+          landingSeen.value = true;
+        }),
+      });
+
+      const wrapper = mountView();
+      wrapper.getComponent(MusicQuizJoinForm).vm.$emit("join", "Guest");
+      await flushPromises();
+
+      expect(mockGameAdapterSetup).toHaveBeenCalledOnce();
+      expect(wrapper.findComponent(MusicQuizJoinForm).exists()).toBe(false);
+      expect(
+        wrapper.find('[data-testid="music-quiz-landing-title"]').exists(),
+      ).toBe(false);
+      // The same listen control stays in the top bar from the landing into
+      // the game, so its toggle keeps track of whether this phone listens.
+      expect(mockListenControlSetup).toHaveBeenCalledOnce();
+      expect(wrapper.find('[data-testid="listen-control"]').exists()).toBe(
+        true,
+      );
+      wrapper.unmount();
+    });
+
+    it("shows a Continue button for an auto-rejoined player who has not seen the landing", async () => {
+      const landingSeen = ref(false);
+      const markLandingSeen = vi.fn(() => {
+        landingSeen.value = true;
+      });
+      mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+      mockUseMusicQuizPlayer.mockReturnValue({
+        info: ref(null),
+        state: ref(playerState),
+        playerId: ref("player-id"),
+        landingSeen,
+        gameRemoved: ref(false),
+        busy: ref(false),
+        loading: ref(false),
+        currentRound: ref(currentRound),
+        join: vi.fn(),
+        submitAnswer: vi.fn(),
+        ready: vi.fn(),
+        markLandingSeen,
+      });
+
+      const wrapper = mountView();
+
+      expect(wrapper.text()).toContain(
+        "providers.music_quiz.game_type_guess_the_song",
+      );
+      expect(mockGameAdapterSetup).not.toHaveBeenCalled();
+      const continueButton = wrapper.get(
+        '[data-testid="music-quiz-landing-continue"]',
+      );
+
+      await continueButton.trigger("click");
+      await flushPromises();
+
+      expect(mockPrimeAudio).toHaveBeenCalledOnce();
+      expect(mockAskAfterJoin).toHaveBeenCalledOnce();
+      expect(mockAskAfterJoin).toHaveBeenCalledWith("player-id");
+      expect(markLandingSeen).toHaveBeenCalledOnce();
+      expect(mockGameAdapterSetup).toHaveBeenCalledOnce();
+      expect(
+        wrapper.find('[data-testid="music-quiz-landing-continue"]').exists(),
+      ).toBe(false);
+      wrapper.unmount();
+    });
+
+    it("skips straight to the game view once the landing was already seen", () => {
+      mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+      mockUseMusicQuizPlayer.mockReturnValue({
+        info: ref(null),
+        state: ref(playerState),
+        playerId: ref("player-id"),
+        landingSeen: ref(true),
+        gameRemoved: ref(false),
+        busy: ref(false),
+        loading: ref(false),
+        currentRound: ref(currentRound),
+        join: vi.fn(),
+        submitAnswer: vi.fn(),
+        ready: vi.fn(),
+        markLandingSeen: vi.fn(),
+      });
+
+      const wrapper = mountView();
+
+      expect(mockGameAdapterSetup).toHaveBeenCalledOnce();
+      expect(
+        wrapper.find('[data-testid="music-quiz-landing-continue"]').exists(),
+      ).toBe(false);
+      wrapper.unmount();
+    });
+
+    it("shows the loading state instead of a stale landing while a foreground refetch is in flight", async () => {
+      // `resetToJoinInfo` clears the player but leaves the previous game's
+      // `info` populated while `fetchInfo` runs in the foreground; the landing
+      // must not render that stale info (or accept a join against it).
+      mockResolveMusicQuizDefinition.mockReturnValue(createDefinition(true));
+      mockUseMusicQuizPlayer.mockReturnValue({
+        info: ref({
+          quiz_type: "guess_the_song",
+          answer_type: "multiple_choice",
+          phase: "lobby",
+          name: "Quiz",
+          player_count: 1,
+          round_count: 5,
+          mode: "venue",
+        }),
+        state: ref(null),
+        playerId: ref(null),
+        rememberedName: ref(""),
+        landingSeen: ref(false),
+        gameRemoved: ref(false),
+        busy: ref(false),
+        loading: ref(true),
+        currentRound: ref(null),
+        join: vi.fn(),
+        submitAnswer: vi.fn(),
+        ready: vi.fn(),
+        markLandingSeen: vi.fn(),
+      });
+
+      const wrapper = mountView();
+
+      expect(wrapper.find("#music-quiz-player-name").exists()).toBe(false);
+      expect(wrapper.text()).toContain("providers.music_quiz.loading");
+      wrapper.unmount();
+    });
+  });
 });
 
 function createDefinition(
@@ -937,6 +1724,10 @@ function createDefinition(
   return {
     game: {
       supportsListenIn,
+      icon: { render: () => h("span", { "data-testid": "game-icon" }) },
+      labelKey: "providers.music_quiz.game_type_guess_the_song",
+      howToPlayDescriptionKey:
+        "providers.music_quiz.how_to_play_guess_the_song_description",
       adapters: {
         player: gameAdapter,
       },
@@ -952,16 +1743,16 @@ function createDefinition(
 function mountView() {
   return mount(MusicQuizPlayerView, {
     global: {
+      // MusicQuizYoureIn uses the globally injected $t.
+      mocks: { $t: (key: string) => key },
       stubs: {
         MusicQuizConnectionBanners: true,
         MusicQuizLeaderboard: true,
-        MusicQuizPlayerHeader: true,
-        MusicQuizSessionHeader: {
-          props: ["listenInEnabled", "mode", "roundLabel"],
-          template:
-            '<div data-testid="music-quiz-session-header" :data-round-label="roundLabel"><span v-if="listenInEnabled">providers.music_quiz.mode_{{ mode }}</span></div>',
+        MusicQuizVolumeControl: {
+          template: '<div data-testid="music-quiz-volume" />',
         },
         MusicQuizPodium: true,
+        MusicQuizPersonalStats: true,
         MusicQuizUnsupportedGame: {
           template: '<div data-testid="unsupported-game" />',
         },

@@ -9,7 +9,6 @@
         :allowed-media-types="MUSIC_QUIZ_SOURCE_MEDIA_TYPES"
         :default-selected-media-types="MUSIC_QUIZ_DEFAULT_SOURCE_MEDIA_TYPES"
         :exclude-uris="selectedSourceUris"
-        :placeholder="$t('providers.music_quiz.search_music')"
         @select="onSourceSelect"
       />
     </Field>
@@ -22,7 +21,7 @@
         <span class="text-muted-foreground">
           {{ $t("providers.music_quiz.selected_music") }}
         </span>
-        <Badge variant="secondary">{{ selectedSummary }}</Badge>
+        <Badge>{{ selectedSummary }}</Badge>
       </div>
       <div
         v-if="selectedSources.length"
@@ -103,6 +102,9 @@ function onSourceSelect(item: MediaItemTypeOrItemMapping) {
   if (!isMusicQuizSourceItem(item)) return;
   addSource(item);
 }
+
+// The step-by-step setup's summary reads the picks' names.
+defineExpose({ selected: selectedSources });
 
 async function onSourceRemove(uri: string) {
   const removedIndex = selectedSources.value.findIndex(

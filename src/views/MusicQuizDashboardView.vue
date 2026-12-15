@@ -5,7 +5,7 @@
     :class="
       presentMode
         ? 'w-full lg:h-full lg:min-h-0 lg:overflow-hidden'
-        : 'mx-auto w-full max-w-6xl p-4 sm:p-5'
+        : 'mx-auto flex min-h-full w-full max-w-6xl flex-col p-4 sm:p-5'
     "
   >
     <MusicQuizPresentStage
@@ -25,7 +25,7 @@
       @exit="exitPresentMode"
     />
 
-    <section v-else class="flex flex-col gap-4">
+    <section v-else class="flex flex-1 flex-col gap-4">
       <header class="flex items-center justify-between gap-3">
         <div class="min-w-0">
           <h1 class="text-2xl font-bold">
@@ -37,13 +37,16 @@
         </div>
         <div class="flex shrink-0 items-center gap-1">
           <Button
-            v-if="isAdmin && musicQuizProviderInstanceId"
+            v-if="
+              showGameSettings ||
+              (canConfigureMusicQuiz && musicQuizProviderInstanceId)
+            "
             variant="ghost"
             size="icon"
             data-testid="music-quiz-settings"
-            :aria-label="$t('providers.music_quiz.settings')"
-            :title="$t('providers.music_quiz.settings')"
-            @click="goToMusicQuizSettings"
+            :aria-label="settingsLabel"
+            :title="settingsLabel"
+            @click="openSettings"
           >
             <Settings class="size-5" />
           </Button>
@@ -58,33 +61,39 @@
 
       <MusicQuizConnectionBanners :degraded="isConnectionDegraded" />
 
-      <Card v-if="!state && !loading" class="mx-auto w-full max-w-xl">
-        <CardContent
-          class="flex flex-col items-center gap-4 px-5 py-8 text-center sm:px-8"
+      <div
+        v-if="!state && !loading"
+        class="flex flex-1 items-center justify-center"
+      >
+        <Empty
+          class="bg-card w-full max-w-xl rounded-xl border border-solid px-5 py-10 shadow-sm sm:px-8"
         >
-          <span
-            class="bg-primary/10 text-primary grid size-14 place-items-center rounded-full"
-          >
-            <PartyPopper class="size-7" />
-          </span>
-          <div class="flex flex-col gap-1">
-            <h2 class="text-xl font-bold">
+          <EmptyHeader>
+            <EmptyMedia
+              variant="icon"
+              class="bg-primary/10 text-primary size-14 rounded-full"
+            >
+              <MicVocal class="size-7" />
+            </EmptyMedia>
+            <EmptyTitle class="text-xl font-bold">
               {{ $t("providers.music_quiz.no_active_game") }}
-            </h2>
-            <p class="text-muted-foreground">
+            </EmptyTitle>
+            <EmptyDescription class="text-base">
               {{ $t("providers.music_quiz.create_intro") }}
-            </p>
-          </div>
-          <Button
-            size="lg"
-            data-testid="new-game-empty"
-            @click="openSetupDialog"
-          >
-            <Plus class="size-4" />
-            {{ $t("providers.music_quiz.new_game") }}
-          </Button>
-        </CardContent>
-      </Card>
+            </EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button
+              size="lg"
+              data-testid="new-game-empty"
+              @click="openSetupDialog"
+            >
+              <Plus class="size-4" />
+              {{ $t("providers.music_quiz.new_game") }}
+            </Button>
+          </EmptyContent>
+        </Empty>
+      </div>
 
       <MusicQuizUnsupportedGame
         v-else-if="state && !activeState"
@@ -106,12 +115,24 @@
         <MusicQuizSessionHeader
           :game="resolvedDefinition.game"
           :name="activeState.name"
-          :phase-label="phaseLabel"
+          :phase-label="headerPhaseLabel"
           :round-label="roundLabel"
           :mode="activeState.mode"
           :listen-in-enabled="listenInEnabled"
+          compact
+          :live-status="phaseLabel"
+          :subtitle="musicHeadline"
         >
           <template #actions>
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="music-quiz-invite"
+              @click="showInviteDialog = true"
+            >
+              <QrCode class="size-4" aria-hidden="true" />
+              {{ $t("providers.music_quiz.invite_players") }}
+            </Button>
             <Button
               variant="outline"
               size="sm"
@@ -124,30 +145,23 @@
           </template>
         </MusicQuizSessionHeader>
 
-        <MusicQuizHostPanel
+        <MusicQuizHostControlStrip
           :state="activeState"
+          :current-round="currentRound"
           :busy="busy"
-          :join-link="joinLink"
           :is-last-round="!!isLastRound"
           :reveal-countdown="resolvedDefinition.game.usesRevealCountdown"
           @end-game="showEndGameDialog = true"
           @present="enterPresentMode"
-          @start="host.start"
+          @start="handleStart"
           @reveal="host.reveal"
           @next="host.next"
           @reset="handleReplay"
           @set-up-new-game="handleSetUpNewGame"
-        >
-          <template #game>
-            <component
-              :is="resolvedDefinition.game.adapters.hostPanel"
-              :state="activeState"
-              :current-round="currentRound"
-            />
-          </template>
-        </MusicQuizHostPanel>
+        />
 
         <template v-if="isActiveRound && currentRound">
+          <MusicQuizRoundFastest :fastest="currentRound.fastest" />
           <component
             :is="resolvedDefinition.game.adapters.host"
             :state="activeState"
@@ -162,6 +176,8 @@
               <MusicQuizLeaderboard
                 :rows="leaderboardRows"
                 :title="$t('players')"
+                :show-ready="activeState.phase === 'reveal'"
+                :round-index="currentRound.round_index"
               />
             </template>
           </component>
@@ -176,26 +192,60 @@
         data-testid="setup-dialog"
         class="max-h-[calc(100dvh-1rem)] overflow-y-auto p-4 sm:max-w-[calc(100%-2rem)] sm:p-6 lg:max-w-3xl"
       >
-        <DialogHeader class="pr-8 text-left">
+        <DialogHeader class="sr-only">
           <DialogTitle>{{ $t("providers.music_quiz.new_game") }}</DialogTitle>
           <DialogDescription>
             {{ $t("providers.music_quiz.create_intro") }}
           </DialogDescription>
         </DialogHeader>
-        <MusicQuizSetupWizard
+        <MusicQuizSteppedSetup
           v-if="showSetupDialog"
           v-model:playback-selection="playbackSelection"
           :busy="busy"
           :available-quiz-types="availableQuizTypes"
           :playback-options="playbackOptions"
           :playback-options-loading="playbackOptionsLoading"
-          :playback-options-legacy="playbackOptionsLegacy"
           :playback-options-error="playbackOptionsError"
           @create="handleCreate"
           @retry-playback-options="host.fetchPlaybackOptions"
         />
       </DialogContent>
     </Dialog>
+
+    <Dialog v-model:open="showInviteDialog">
+      <DialogContent
+        data-testid="invite-dialog"
+        class="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-sm"
+      >
+        <DialogHeader>
+          <DialogTitle>{{
+            $t("providers.music_quiz.invite_players")
+          }}</DialogTitle>
+          <DialogDescription class="sr-only">
+            {{ $t("providers.music_quiz.invite_players") }}
+          </DialogDescription>
+        </DialogHeader>
+        <div class="min-h-0 overflow-y-auto">
+          <MusicQuizQrCard :join-link="joinLink" />
+        </div>
+        <DialogFooter>
+          <Button class="w-full" @click="showInviteDialog = false">
+            {{ $t("close") }}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <MusicQuizGameSettingsSheet
+      v-if="activeState && resolvedDefinition"
+      v-model:open="showGameSettingsSheet"
+      :state="activeState"
+      :game="resolvedDefinition.game"
+      :show-plugin-settings="
+        canConfigureMusicQuiz && !!musicQuizProviderInstanceId
+      "
+      @plugin-settings="goToMusicQuizSettings"
+    />
 
     <MusicQuizEndGameDialog
       v-model="showEndGameDialog"
@@ -206,38 +256,53 @@
 </template>
 
 <script setup lang="ts">
-import MusicQuizConnectionBanners from "@/components/music-quiz/MusicQuizConnectionBanners.vue";
-import MusicQuizEndGameDialog from "@/components/music-quiz/MusicQuizEndGameDialog.vue";
 import {
   getMusicQuizPhaseLabelKey,
   resolveMusicQuizDefinition,
   supportsMusicQuizListenIn,
 } from "@/components/music-quiz/game_types";
-import MusicQuizHostPanel from "@/components/music-quiz/MusicQuizHostPanel.vue";
+import MusicQuizConnectionBanners from "@/components/music-quiz/MusicQuizConnectionBanners.vue";
+import MusicQuizEndGameDialog from "@/components/music-quiz/MusicQuizEndGameDialog.vue";
+import MusicQuizGameSettingsSheet from "@/components/music-quiz/MusicQuizGameSettingsSheet.vue";
+import MusicQuizHostControlStrip from "@/components/music-quiz/MusicQuizHostControlStrip.vue";
 import MusicQuizLeaderboard, {
   type MusicQuizLeaderboardRow,
 } from "@/components/music-quiz/MusicQuizLeaderboard.vue";
-import MusicQuizPresentStage from "@/components/music-quiz/MusicQuizPresentStage.vue";
 import MusicQuizPreparingState from "@/components/music-quiz/MusicQuizPreparingState.vue";
+import MusicQuizPresentStage from "@/components/music-quiz/MusicQuizPresentStage.vue";
+import MusicQuizQrCard from "@/components/music-quiz/MusicQuizQrCard.vue";
+import MusicQuizRoundFastest from "@/components/music-quiz/MusicQuizRoundFastest.vue";
 import MusicQuizSessionHeader from "@/components/music-quiz/MusicQuizSessionHeader.vue";
 import MusicQuizSessionPanels from "@/components/music-quiz/MusicQuizSessionPanels.vue";
-import MusicQuizSetupWizard from "@/components/music-quiz/MusicQuizSetupWizard.vue";
+import MusicQuizSteppedSetup from "@/components/music-quiz/MusicQuizSteppedSetup.vue";
 import MusicQuizUnsupportedGame from "@/components/music-quiz/MusicQuizUnsupportedGame.vue";
 import ShowDashboardButton from "@/components/ShowDashboardButton.vue";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import {
   isSupportedMusicQuiz,
   type MusicQuizCreateRequest,
+  type MusicQuizMode,
 } from "@/composables/music-quiz/useMusicQuiz";
+import { useMusicQuizGameSettings } from "@/composables/music-quiz/useMusicQuizGameSettings";
 import { useMusicQuizHost } from "@/composables/music-quiz/useMusicQuizHost";
+import { useMusicQuizInviteDialog } from "@/composables/music-quiz/useMusicQuizInviteDialog";
+import { getMusicQuizSourceHeadline } from "@/helpers/music_quiz_sources";
 import {
   getMusicQuizRoundScoreLabel,
   getMusicQuizWinnerText,
@@ -245,10 +310,11 @@ import {
 } from "@/helpers/music_quiz";
 import type { MusicQuizPlaybackSelection } from "@/helpers/music_quiz_playback";
 import api, { ConnectionState } from "@/plugins/api";
-import { ProviderType } from "@/plugins/api/interfaces";
+import { ProviderType, Scope } from "@/plugins/api/interfaces";
 import { authManager } from "@/plugins/auth";
 import { $t } from "@/plugins/i18n";
-import { Gamepad2, PartyPopper, Plus, Settings } from "@lucide/vue";
+import { webPlayer } from "@/plugins/web_player";
+import { Gamepad2, MicVocal, Plus, QrCode, Settings } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { toast } from "vue-sonner";
@@ -266,7 +332,6 @@ const {
   availableQuizTypes,
   playbackOptions,
   playbackOptionsLoading,
-  playbackOptionsLegacy,
   playbackOptionsError,
   currentRound,
   isLastRound,
@@ -323,6 +388,19 @@ const phaseLabel = computed(() => {
     : "";
 });
 
+const musicHeadline = computed(() =>
+  getMusicQuizSourceHeadline(activeState.value?.sources ?? []),
+);
+
+const { showInviteDialog } = useMusicQuizInviteDialog(activeState);
+// The compact header only keeps the lobby's "Waiting for players" status.
+const headerPhaseLabel = computed(() =>
+  activeState.value?.phase !== "lobby" ? "" : phaseLabel.value,
+);
+
+const { showGameSettings, showGameSettingsSheet, settingsLabel, openSettings } =
+  useMusicQuizGameSettings(() => !!activeState.value, goToMusicQuizSettings);
+
 const roundLabel = computed(() => {
   if (!activeState.value || !currentRound.value) return "";
   return `${$t("providers.music_quiz.round_label")} ${currentRound.value.round_index + 1} / ${activeState.value.round_count}`;
@@ -362,12 +440,15 @@ const playbackSelection = ref<MusicQuizPlaybackSelection>({
   venuePlayerId: null,
 });
 const musicQuizProviderInstanceId = ref<string | null>(null);
-const isAdmin = computed(() => authManager.isAdmin());
+// the settings shortcut opens the plugin config, which takes managing every provider
+const canConfigureMusicQuiz = computed(() =>
+  authManager.hasScope(Scope.CONFIG_PROVIDERS_WRITE),
+);
 
 watch(
-  isAdmin,
-  (admin) => {
-    if (admin && !musicQuizProviderInstanceId.value) {
+  canConfigureMusicQuiz,
+  (canConfigure) => {
+    if (canConfigure && !musicQuizProviderInstanceId.value) {
       void resolveMusicQuizProviderInstance();
     }
   },
@@ -392,7 +473,14 @@ function playAlong() {
 }
 
 async function handleCreate(request: MusicQuizCreateRequest) {
+  primeVenueAudio(request.playback_mode, request.venue_player_id);
   if (await host.create(request)) showSetupDialog.value = false;
+}
+
+async function handleStart() {
+  const playback = activeState.value?.playback;
+  if (playback) primeVenueAudio(playback.mode, playback.venue_player_id);
+  await host.start();
 }
 
 async function handleReplay() {
@@ -463,6 +551,17 @@ async function resolveMusicQuizProviderInstance() {
   } catch (error) {
     musicQuizProviderInstanceId.value = null;
     console.error("Failed to load Music Quiz settings:", error);
+  }
+}
+
+// the quiz audio starts after the host's click, so unlock this browser's audio
+// output within the click when it is the venue player
+function primeVenueAudio(
+  mode: MusicQuizMode | null | undefined,
+  venuePlayerId: string | null | undefined,
+) {
+  if (mode === "venue" && venuePlayerId === webPlayer.player_id) {
+    webPlayer.primeAudio();
   }
 }
 </script>

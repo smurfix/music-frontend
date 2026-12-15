@@ -16,37 +16,40 @@ import {
   AudioQuality,
   ContentType,
   CrossfadeMode,
+  type DSPFilter,
+  DSPFilterType,
   DSPState,
+  type ItemMapping,
   MediaType,
-  type OutputProtocol,
-  ProviderStage,
-  ProviderType,
   type StreamDetails,
   VolumeNormalizationMode,
 } from "@/plugins/api/interfaces";
+import {
+  audioDSPDetails,
+  audioFidelity,
+  audioNormalizationDetails,
+  audioOutputDetails,
+  audioProcessingChain,
+  audioQueueProcessing,
+} from "../fixtures/audioProcessing";
+import { audioFormat } from "../fixtures/audioFormat";
+import { itemMapping } from "../fixtures/itemMapping";
+import { outputProtocol } from "../fixtures/outputProtocol";
+import { streamDetails } from "../fixtures/streamDetails";
 
-vi.mock("@/plugins/api", () => ({
-  default: {
-    getProviderName: vi.fn<MusicAssistantApi["getProviderName"]>(),
-    getProviderManifest: vi.fn<MusicAssistantApi["getProviderManifest"]>(
-      (providerId: string) => ({
-        allow_disable: true,
-        builtin: false,
-        codeowners: [],
-        credits: [],
-        description: "",
-        domain: providerId,
-        icon_images: [],
-        multi_instance: true,
-        name: providerId,
-        requirements: [],
-        stage: ProviderStage.STABLE,
-        type: ProviderType.MUSIC,
-      }),
-    ),
-    players: {},
-  },
-}));
+vi.mock("@/plugins/api", async () => {
+  const { providerManifest } = await import("../fixtures/providerManifest");
+  return {
+    default: {
+      getProviderName: vi.fn<MusicAssistantApi["getProviderName"]>(),
+      getProviderManifest: vi.fn<MusicAssistantApi["getProviderManifest"]>(
+        (providerId: string) => providerManifest({ domain: providerId }),
+      ),
+      players: {},
+    },
+  };
+});
+
 vi.mock("@/composables/useDSPPresets", () => ({
   useDSPPresets: () => ({
     getPresetName: vi.fn(),
@@ -68,13 +71,21 @@ const dependencies: AudioProcessingDetailsDependencies = {
   getPresetName: (presetId) =>
     presetId ? presetNames.get(presetId) : undefined,
   getIRName: (irId) => (irId ? irNames.get(irId) : undefined),
+  getPlayerName: (player) => player.name,
   players: makePlayers(),
+  canOpenSettings: true,
+  expertMode: false,
+  loadDSPConfig: vi.fn(),
 };
 
 beforeEach(() => {
   i18n.global.locale.value = "en";
   dependencies.locale = "en-US";
   dependencies.players = makePlayers();
+  dependencies.getPlayerName = (player) => player.name;
+  dependencies.canOpenSettings = true;
+  dependencies.expertMode = false;
+  vi.mocked(dependencies.loadDSPConfig).mockReset();
   presetNames.clear();
   presetNames.set("preset-1", "Living room");
   irNames.clear();
@@ -90,9 +101,69 @@ describe("buildAudioProcessingDetailsDisplay", () => {
       providerIconDomain: "test--instance",
     });
     expect(display.inputStages[1]).toMatchObject({
-      title: "FLAC",
+      title: "Lossless, compressed",
       icon: FileIcon,
     });
+    expect(display.inputStages[0].subtitleParts).toBeUndefined();
+    expect(display.inputStages[0].subtitleLink).toBeUndefined();
+  });
+
+  it.each([
+    [MediaType.ALBUM, "Album"],
+    [MediaType.PLAYLIST, "Playlist"],
+  ])(
+    "names the %s the track was played from under its source",
+    (mediaType, label) => {
+      const container = itemMapping({
+        item_id: "7",
+        provider: "tidal--1",
+        media_type: mediaType,
+        name: "Road Trip",
+      });
+
+      const display = buildDisplay(
+        {},
+        makeFormat(),
+        undefined,
+        undefined,
+        container,
+      );
+
+      expect(display.inputStages[0]).toMatchObject({
+        title: "Test provider",
+        subtitleParts: ["Playing from Road Trip", label],
+        subtitleLink: {
+          to: {
+            name: mediaType,
+            params: { provider: "tidal--1", itemId: "7" },
+          },
+          label: "Open Road Trip",
+        },
+      });
+    },
+  );
+
+  it("names a folder the track was played from without a link", () => {
+    const container = itemMapping({
+      item_id: "Late Night Mix",
+      provider: "filesystem_local--1",
+      media_type: MediaType.FOLDER,
+      name: "Late Night Mix",
+    });
+
+    const stage = buildDisplay(
+      {},
+      makeFormat(),
+      undefined,
+      undefined,
+      container,
+    ).inputStages[0];
+
+    expect(stage.subtitleParts).toEqual([
+      "Playing from Late Night Mix",
+      "Folder",
+    ]);
+    expect(stage.subtitleLink).toBeUndefined();
   });
 
   it.each([
@@ -108,7 +179,9 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     });
     const display = buildDisplay(
       {
-        outputs: [{ player_ids: ["office"], output_format: format }],
+        outputs: [
+          audioOutputDetails({ player_ids: ["office"], output_format: format }),
+        ],
       },
       format,
     );
@@ -121,7 +194,12 @@ describe("buildAudioProcessingDetailsDisplay", () => {
 
   it("uses the native player provider for direct output", () => {
     const destination = buildDisplay({
-      outputs: [{ player_ids: ["office"], output_format: makeFormat() }],
+      outputs: [
+        audioOutputDetails({
+          player_ids: ["office"],
+          output_format: makeFormat(),
+        }),
+      ],
     }).outputPaths[0].destination;
 
     expect(destination).toMatchObject({
@@ -136,14 +214,19 @@ describe("buildAudioProcessingDetailsDisplay", () => {
       const protocolId = `${protocolDomain}-kitchen`;
       dependencies.players.kitchen.active_output_protocol = protocolId;
       dependencies.players.kitchen.output_protocols = [
-        makeOutputProtocol({
+        outputProtocol({
           output_protocol_id: protocolId,
           protocol_domain: protocolDomain,
         }),
       ];
 
       const destination = buildDisplay({
-        outputs: [{ player_ids: ["kitchen"], output_format: makeFormat() }],
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["kitchen"],
+            output_format: makeFormat(),
+          }),
+        ],
       }).outputPaths[0].destination;
 
       expect(destination).toMatchObject({
@@ -156,10 +239,10 @@ describe("buildAudioProcessingDetailsDisplay", () => {
   it("resolves older protocol IDs to one visible parent", () => {
     const destination = buildDisplay({
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["airplay-kitchen", "kitchen"],
           output_format: makeFormat(),
-        },
+        }),
       ],
     }).outputPaths[0].destination;
 
@@ -182,7 +265,12 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     };
 
     const destination = buildDisplay({
-      outputs: [{ player_ids: ["kitchen"], output_format: makeFormat() }],
+      outputs: [
+        audioOutputDetails({
+          player_ids: ["kitchen"],
+          output_format: makeFormat(),
+        }),
+      ],
     }).outputPaths[0].destination;
 
     expect(destination).toHaveProperty("icon");
@@ -204,10 +292,10 @@ describe("buildAudioProcessingDetailsDisplay", () => {
 
       const destination = buildDisplay({
         outputs: [
-          {
+          audioOutputDetails({
             player_ids: [playerId],
             output_format: makeFormat(),
-          },
+          }),
         ],
       }).outputPaths[0].destination;
 
@@ -218,15 +306,30 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     },
   );
 
+  it("names the destination with the injected player name", () => {
+    dependencies.getPlayerName = (player) => `Shown ${player.name}`;
+
+    const destination = buildDisplay({
+      outputs: [
+        audioOutputDetails({
+          player_ids: ["office"],
+          output_format: makeFormat(),
+        }),
+      ],
+    }).outputPaths[0].destination;
+
+    expect(destination.title).toBe("Shown Office");
+  });
+
   it("keeps a missing protocol ID generic without an exact parent mapping", () => {
     dependencies.players.kitchen.output_protocols = [];
 
     const destination = buildDisplay({
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["airplay-kitchen"],
           output_format: makeFormat(),
-        },
+        }),
       ],
     }).outputPaths[0].destination;
 
@@ -240,10 +343,10 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     dependencies.players.office.provider = "sonos--office";
     let destination = buildDisplay({
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["kitchen", "office"],
           output_format: makeFormat(),
-        },
+        }),
       ],
     }).outputPaths[0].destination;
     expect(destination).toMatchObject({ providerIconDomain: "sonos" });
@@ -251,10 +354,10 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     dependencies.players.office.provider = "squeezelite--office";
     destination = buildDisplay({
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["kitchen", "office"],
           output_format: makeFormat(),
-        },
+        }),
       ],
     }).outputPaths[0].destination;
     expect(destination).toHaveProperty("icon");
@@ -264,14 +367,14 @@ describe("buildAudioProcessingDetailsDisplay", () => {
   it("uses a shared active protocol icon for grouped output", () => {
     dependencies.players.office.active_output_protocol = "airplay-office";
     dependencies.players.office.output_protocols = [
-      makeOutputProtocol({ output_protocol_id: "airplay-office" }),
+      outputProtocol({ output_protocol_id: "airplay-office" }),
     ];
     let destination = buildDisplay({
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["kitchen", "office"],
           output_format: makeFormat(),
-        },
+        }),
       ],
     }).outputPaths[0].destination;
     expect(destination).toMatchObject({ providerIconDomain: "airplay" });
@@ -280,10 +383,10 @@ describe("buildAudioProcessingDetailsDisplay", () => {
       "snapcast";
     destination = buildDisplay({
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["kitchen", "office"],
           output_format: makeFormat(),
-        },
+        }),
       ],
     }).outputPaths[0].destination;
     expect(destination).toHaveProperty("icon");
@@ -297,20 +400,20 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     });
     const direct = buildDisplay(
       {
-        queue_processing: {
+        queue_processing: audioQueueProcessing({
           pcm_format: makeFormat({
             content_type: ContentType.PCM_S16LE,
             codec_type: ContentType.PCM_S16LE,
             sample_rate: 44100,
             bit_depth: 16,
           }),
-        },
+        }),
         outputs: [
-          {
+          audioOutputDetails({
             player_ids: ["kitchen"],
             output_format: sourceFormat,
-            fidelity: { bit_perfect: true },
-          },
+            fidelity: audioFidelity({ bit_perfect: true }),
+          }),
         ],
       },
       sourceFormat,
@@ -321,21 +424,23 @@ describe("buildAudioProcessingDetailsDisplay", () => {
 
     const headroom = buildDisplay(
       {
-        queue_processing: {
+        queue_processing: audioQueueProcessing({
           pcm_format: makeFormat({
             content_type: ContentType.PCM_F32LE,
             codec_type: ContentType.PCM_F32LE,
             sample_rate: 48000,
             bit_depth: 32,
           }),
-          normalization: { mode: VolumeNormalizationMode.DYNAMIC },
-        },
+          normalization: audioNormalizationDetails({
+            mode: VolumeNormalizationMode.DYNAMIC,
+          }),
+        }),
         outputs: [
-          {
+          audioOutputDetails({
             player_ids: ["kitchen"],
             output_format: sourceFormat,
-            fidelity: { bit_perfect: false },
-          },
+            fidelity: audioFidelity({ bit_perfect: false }),
+          }),
         ],
       },
       sourceFormat,
@@ -352,14 +457,14 @@ describe("buildAudioProcessingDetailsDisplay", () => {
   it("uses codec-aware fidelity wording", () => {
     const lossy = buildDisplay({
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["kitchen"],
           output_format: makeFormat({
             content_type: ContentType.M4A,
             codec_type: ContentType.AAC,
           }),
-          fidelity: { bit_perfect: false },
-        },
+          fidelity: audioFidelity({ bit_perfect: false }),
+        }),
       ],
     });
     expect(lossy.outputPaths[0].stages.at(-1)?.details).toContain(
@@ -368,11 +473,11 @@ describe("buildAudioProcessingDetailsDisplay", () => {
 
     const lossless = buildDisplay({
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["kitchen"],
           output_format: makeFormat(),
-          fidelity: { bit_perfect: false },
-        },
+          fidelity: audioFidelity({ bit_perfect: false }),
+        }),
       ],
     });
     expect(lossless.outputPaths[0].stages.at(-1)?.details).toContain(
@@ -380,18 +485,225 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     );
   });
 
-  it("resolves presets and protocol-parent destinations", () => {
-    const chain: AudioProcessingChain = {
-      input_fidelity: { quality: AudioQuality.LOSSLESS },
+  it("links the DSP rows of a single-speaker output to its DSP settings", () => {
+    const display = buildDisplay({
       outputs: [
-        {
-          player_ids: ["airplay-kitchen", "office"],
-          dsp: {
+        audioOutputDetails({
+          player_ids: ["airplay-kitchen"],
+          dsp: audioDSPDetails({
             state: DSPState.ENABLED,
             preset_id: "preset-1",
-          },
+          }),
           output_format: makeFormat(),
-        },
+        }),
+      ],
+    });
+    const dspStages = display.outputPaths[0].stages.filter((stage) =>
+      stage.key.startsWith("dsp-"),
+    );
+
+    expect(dspStages).toHaveLength(2);
+    for (const stage of dspStages) {
+      expect(stage.link).toEqual({
+        to: { name: "editplayerdsp", params: { playerId: "kitchen" } },
+        label: "Open DSP settings",
+      });
+    }
+  });
+
+  it("links the gain rows to their own DSP stages", () => {
+    const display = buildDisplay({
+      outputs: [
+        audioOutputDetails({
+          player_ids: ["airplay-kitchen"],
+          dsp: audioDSPDetails({
+            state: DSPState.ENABLED,
+            input_gain: -3,
+            output_gain: 2,
+          }),
+          output_format: makeFormat(),
+        }),
+      ],
+    });
+    const linkOf = (key: string) =>
+      display.outputPaths[0].stages.find((stage) => stage.key === key)?.link
+        ?.to;
+
+    expect(linkOf("dsp-input-gain-0")).toEqual({
+      name: "editplayerdsp",
+      params: { playerId: "kitchen" },
+      query: { stage: "input" },
+    });
+    expect(linkOf("dsp-output-gain-0")).toEqual({
+      name: "editplayerdsp",
+      params: { playerId: "kitchen" },
+      query: { stage: "output" },
+    });
+  });
+
+  describe("a filter row's link", () => {
+    const peq = (preamp: number): DSPFilter => ({
+      type: DSPFilterType.PARAMETRIC_EQ,
+      enabled: true,
+      preamp,
+      per_channel_preamp: {},
+      bands: [],
+    });
+    const hiddenFilters: DSPFilter[] = [
+      { type: DSPFilterType.BALANCE, enabled: true, balance: 0 },
+      { type: DSPFilterType.GAIN, enabled: false, gain: 3 },
+    ];
+    const dspPage = (stage?: string) => ({
+      name: "editplayerdsp",
+      params: { playerId: "kitchen" },
+      ...(stage === undefined ? {} : { query: { stage } }),
+    });
+
+    // the link of each shown filter, with the player's config holding `config`
+    function filterLinks(shown: DSPFilter[], config: DSPFilter[]) {
+      vi.mocked(dependencies.loadDSPConfig).mockResolvedValue({
+        enabled: true,
+        filters: config,
+        input_gain: 0,
+        output_gain: 0,
+      });
+      const display = buildDisplay({
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["airplay-kitchen"],
+            dsp: audioDSPDetails({ state: DSPState.ENABLED, filters: shown }),
+            output_format: makeFormat(),
+          }),
+        ],
+      });
+      return display.outputPaths[0].stages
+        .filter((stage) => stage.key.startsWith("dsp-filter-"))
+        .map((stage) => stage.link!);
+    }
+
+    it("opens the filter past the ones the signal path leaves out", async () => {
+      const [link] = filterLinks([peq(-2)], [...hiddenFilters, peq(-2)]);
+
+      expect(link.to).toEqual(dspPage());
+      expect(await link.resolve?.()).toEqual(dspPage("2"));
+      expect(dependencies.loadDSPConfig).toHaveBeenCalledWith("kitchen");
+    });
+
+    it("opens the same occurrence of identical filters", async () => {
+      const links = filterLinks(
+        [peq(-2), peq(-2)],
+        [peq(-2), ...hiddenFilters, peq(-2)],
+      );
+
+      expect(await links[0].resolve?.()).toEqual(dspPage("0"));
+      expect(await links[1].resolve?.()).toEqual(dspPage("3"));
+    });
+
+    it("opens the default stage when the filter has changed", async () => {
+      const [link] = filterLinks([peq(-2)], [peq(-5)]);
+
+      expect(await link.resolve?.()).toEqual(dspPage());
+    });
+
+    it("opens the default stage when the config fails to load", async () => {
+      const [link] = filterLinks([peq(-2)], [peq(-2)]);
+      vi.mocked(dependencies.loadDSPConfig).mockRejectedValue(new Error());
+
+      expect(await link.resolve?.()).toEqual(dspPage());
+    });
+  });
+
+  it("does not link the DSP rows of an output to several speakers", () => {
+    const display = buildDisplay({
+      outputs: [
+        audioOutputDetails({
+          player_ids: ["airplay-kitchen", "office"],
+          dsp: audioDSPDetails({
+            state: DSPState.ENABLED,
+            preset_id: "preset-1",
+          }),
+          output_format: makeFormat(),
+        }),
+      ],
+    });
+
+    expect(
+      display.outputPaths[0].stages.some((stage) => stage.link !== undefined),
+    ).toBe(false);
+  });
+
+  it.each([
+    ["the queue", "queue-1", true],
+    ["a live source", undefined, false],
+  ])("links normalization and crossfade for %s", (_label, queueId, linked) => {
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          normalization: audioNormalizationDetails({
+            mode: VolumeNormalizationMode.DYNAMIC,
+          }),
+        }),
+      },
+      makeFormat(),
+      CrossfadeMode.STANDARD_CROSSFADE,
+      queueId,
+    );
+    const expected = linked
+      ? {
+          to: { name: "editqueue", params: { queueId: "queue-1" } },
+          label: "Open playback settings",
+        }
+      : undefined;
+
+    for (const key of ["normalization", "crossfade"]) {
+      expect(
+        display.processingStages.find((stage) => stage.key === key)?.link,
+      ).toEqual(expected);
+    }
+  });
+
+  it("links nothing for a user who may not open settings", () => {
+    dependencies.canOpenSettings = false;
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          normalization: audioNormalizationDetails({
+            mode: VolumeNormalizationMode.DYNAMIC,
+          }),
+        }),
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["airplay-kitchen"],
+            dsp: audioDSPDetails({ state: DSPState.ENABLED }),
+            output_format: makeFormat(),
+          }),
+        ],
+      },
+      makeFormat(),
+      CrossfadeMode.STANDARD_CROSSFADE,
+      "queue-1",
+    );
+    const stages = [
+      ...display.processingStages,
+      ...display.outputPaths[0].stages,
+    ];
+
+    expect(stages.some((stage) => stage.link !== undefined)).toBe(false);
+    expect(display.outputPaths[0].destination.title).toBe("Kitchen");
+  });
+
+  it("resolves presets and protocol-parent destinations", () => {
+    const chain: Partial<AudioProcessingChain> = {
+      input_fidelity: audioFidelity({ quality: AudioQuality.LOSSLESS }),
+      outputs: [
+        audioOutputDetails({
+          player_ids: ["airplay-kitchen", "office"],
+          dsp: audioDSPDetails({
+            state: DSPState.ENABLED,
+            preset_id: "preset-1",
+          }),
+          output_format: makeFormat(),
+        }),
       ],
     };
     const display = buildDisplay(chain);
@@ -414,11 +726,11 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     (sourceChannel, title, icon) => {
       const display = buildDisplay({
         outputs: [
-          {
+          audioOutputDetails({
             player_ids: ["office"],
             source_channel: sourceChannel,
             output_format: makeFormat(),
-          },
+          }),
         ],
       });
 
@@ -434,26 +746,29 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     "keeps %s crossfade in headroom reasons",
     (crossfadeMode) => {
       const display = buildDisplay({
-        queue_processing: {
+        queue_processing: audioQueueProcessing({
           pcm_format: makeFormat({
             content_type: ContentType.PCM_F32LE,
             codec_type: ContentType.PCM_F32LE,
             bit_depth: 32,
           }),
           crossfade_mode: crossfadeMode,
-        },
+        }),
         outputs: [
-          {
+          audioOutputDetails({
             player_ids: ["kitchen"],
             output_format: makeFormat(),
-            fidelity: { bit_perfect: false },
-          },
+            fidelity: audioFidelity({ bit_perfect: false }),
+          }),
         ],
       });
 
-      expect(display.processingStages.map((stage) => stage.title)).toContain(
-        "Crossfade: Unknown",
-      );
+      expect(
+        display.processingStages.find((stage) => stage.key === "crossfade"),
+      ).toMatchObject({
+        title: "Crossfade",
+        subtitleParts: ["Unknown"],
+      });
       expect(display.processingStages[0].details).toContain(
         "Floating-point headroom is available for: Crossfade.",
       );
@@ -462,20 +777,20 @@ describe("buildAudioProcessingDetailsDisplay", () => {
 
   it("excludes disabled crossfade from headroom reasons", () => {
     const display = buildDisplay({
-      queue_processing: {
+      queue_processing: audioQueueProcessing({
         pcm_format: makeFormat({
           content_type: ContentType.PCM_F32LE,
           codec_type: ContentType.PCM_F32LE,
           bit_depth: 32,
         }),
         crossfade_mode: CrossfadeMode.DISABLED,
-      },
+      }),
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["kitchen"],
           output_format: makeFormat(),
-          fidelity: { bit_perfect: false },
-        },
+          fidelity: audioFidelity({ bit_perfect: false }),
+        }),
       ],
     });
 
@@ -485,36 +800,345 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     );
   });
 
+  it.each([
+    [CrossfadeMode.SMART_CROSSFADE, "Smart"],
+    [CrossfadeMode.STANDARD_CROSSFADE, "Standard"],
+  ])(
+    "shows %s crossfade intent before a transition is reported",
+    (crossfadeIntent, label) => {
+      const display = buildDisplay(
+        {
+          queue_processing: audioQueueProcessing({
+            crossfade_mode: CrossfadeMode.DISABLED,
+          }),
+        },
+        makeFormat(),
+        crossfadeIntent,
+      );
+
+      expect(
+        display.processingStages.find((stage) => stage.key === "crossfade"),
+      ).toMatchObject({
+        title: "Crossfade",
+        subtitleParts: [label],
+      });
+    },
+  );
+
+  it("shows a reported voice-over whatever the crossfade intent", () => {
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          crossfade_mode: CrossfadeMode.VOICE_OVER,
+        }),
+      },
+      makeFormat(),
+      CrossfadeMode.DISABLED,
+    );
+
+    expect(
+      display.processingStages.find((stage) => stage.key === "crossfade"),
+    ).toMatchObject({
+      title: "Crossfade",
+      subtitleParts: ["Voice-over, music ducked under it"],
+    });
+  });
+
+  it("prefers crossfade intent over the reported fallback mode", () => {
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          crossfade_mode: CrossfadeMode.STANDARD_CROSSFADE,
+        }),
+      },
+      makeFormat(),
+      CrossfadeMode.SMART_CROSSFADE,
+    );
+
+    expect(
+      display.processingStages.find((stage) => stage.key === "crossfade"),
+    ).toMatchObject({
+      title: "Crossfade",
+      subtitleParts: ["Smart"],
+    });
+  });
+
+  it("keeps the path direct when the source handled the processing", () => {
+    const sourceFormat = makeFormat({ sample_rate: 44100, bit_depth: 16 });
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          pcm_format: makeFormat({
+            content_type: ContentType.PCM_S16LE,
+            codec_type: ContentType.PCM_S16LE,
+            sample_rate: 44100,
+            bit_depth: 16,
+          }),
+          normalization: audioNormalizationDetails({
+            mode: VolumeNormalizationMode.SOURCE,
+          }),
+          crossfade_mode: CrossfadeMode.SOURCE,
+        }),
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["kitchen"],
+            output_format: sourceFormat,
+            fidelity: audioFidelity({ bit_perfect: true }),
+          }),
+        ],
+      },
+      sourceFormat,
+      CrossfadeMode.SMART_CROSSFADE,
+    );
+
+    // both steps are reported, but neither is ours, so the shared path stays direct
+    expect(display.processingStages.map((stage) => stage.title)).toEqual([
+      "Direct signal path",
+      "Volume normalization",
+      "Crossfade",
+    ]);
+    const normalization = display.processingStages[1];
+    expect(normalization.subtitleParts).toEqual(["Applied by Test provider"]);
+    expect(display.processingStages[2].subtitleParts).toEqual([
+      "Applied by Test provider",
+    ]);
+    // our target and measurement describe neither, so there is nothing to list
+    expect(normalization.details).toEqual([]);
+  });
+
+  it("still reports a transform of ours alongside a source-handled one", () => {
+    const sourceFormat = makeFormat({ sample_rate: 44100, bit_depth: 16 });
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          pcm_format: makeFormat({
+            content_type: ContentType.PCM_S16LE,
+            codec_type: ContentType.PCM_S16LE,
+            sample_rate: 44100,
+            bit_depth: 16,
+          }),
+          normalization: audioNormalizationDetails({
+            mode: VolumeNormalizationMode.SOURCE,
+          }),
+          playback_speed: 1.25,
+        }),
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["kitchen"],
+            output_format: sourceFormat,
+            fidelity: audioFidelity({ bit_perfect: true }),
+          }),
+        ],
+      },
+      sourceFormat,
+    );
+
+    // the speed change is ours, so the path is no longer direct
+    expect(display.processingStages.map((stage) => stage.title)).toEqual([
+      "Volume normalization",
+      "Playback speed: 1.25x",
+    ]);
+  });
+
+  it("lets a normalization of ours suppress the direct path", () => {
+    const sourceFormat = makeFormat({ sample_rate: 44100, bit_depth: 16 });
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          pcm_format: makeFormat({
+            content_type: ContentType.PCM_S16LE,
+            codec_type: ContentType.PCM_S16LE,
+            sample_rate: 44100,
+            bit_depth: 16,
+          }),
+          normalization: audioNormalizationDetails({
+            mode: VolumeNormalizationMode.MEASUREMENT_ONLY,
+          }),
+        }),
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["kitchen"],
+            output_format: sourceFormat,
+            fidelity: audioFidelity({ bit_perfect: true }),
+          }),
+        ],
+      },
+      sourceFormat,
+    );
+
+    expect(display.processingStages.map((stage) => stage.title)).not.toContain(
+      "Direct signal path",
+    );
+  });
+
+  it("does not call a provider's own wider handoff an internal conversion", () => {
+    // a Spotify soloist stream: a 24-bit tier decoded upstream and handed over as
+    // 32-bit PCM, so Music Assistant received the wider container rather than made it
+    const sourceFormat = makeFormat({
+      content_type: ContentType.FLAC,
+      codec_type: ContentType.FLAC,
+      sample_rate: 44100,
+      bit_depth: 24,
+    });
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          pcm_format: makeFormat({
+            content_type: ContentType.PCM_S32LE,
+            codec_type: ContentType.PCM_S32LE,
+            sample_rate: 44100,
+            bit_depth: 32,
+          }),
+        }),
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["kitchen"],
+            output_format: sourceFormat,
+            fidelity: audioFidelity({ bit_perfect: true }),
+          }),
+        ],
+      },
+      sourceFormat,
+    );
+
+    expect(display.processingStages.map((stage) => stage.title)).toEqual([
+      "Direct signal path",
+    ]);
+  });
+
+  it("still reports an internal format that narrows the source", () => {
+    const sourceFormat = makeFormat({
+      content_type: ContentType.FLAC,
+      codec_type: ContentType.FLAC,
+      sample_rate: 44100,
+      bit_depth: 24,
+    });
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          pcm_format: makeFormat({
+            content_type: ContentType.PCM_S16LE,
+            codec_type: ContentType.PCM_S16LE,
+            sample_rate: 44100,
+            bit_depth: 16,
+          }),
+        }),
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["kitchen"],
+            output_format: sourceFormat,
+            fidelity: audioFidelity({ bit_perfect: false }),
+          }),
+        ],
+      },
+      sourceFormat,
+    );
+
+    expect(display.processingStages.map((stage) => stage.title)).toEqual([
+      "Internal format conversion",
+    ]);
+  });
+
+  it("does not contradict itself when only the source processed the audio", () => {
+    const sourceFormat = makeFormat({ sample_rate: 44100, bit_depth: 16 });
+    const display = buildDisplay(
+      {
+        queue_processing: audioQueueProcessing({
+          pcm_format: makeFormat({
+            content_type: ContentType.PCM_S16LE,
+            codec_type: ContentType.PCM_S16LE,
+            sample_rate: 44100,
+            bit_depth: 16,
+          }),
+          normalization: audioNormalizationDetails({
+            mode: VolumeNormalizationMode.SOURCE,
+          }),
+          crossfade_mode: CrossfadeMode.SOURCE,
+        }),
+        outputs: [
+          audioOutputDetails({
+            player_ids: ["kitchen"],
+            output_format: sourceFormat,
+            // an output that is not bit-perfect takes the other half of the fork
+            fidelity: audioFidelity({ bit_perfect: false }),
+          }),
+        ],
+      },
+      sourceFormat,
+    );
+
+    const context = display.processingStages[0];
+    expect(context.title).toBe("No shared transforms reported");
+    // the panel lists the source's two steps two rows below, so this line has to
+    // speak for us rather than for the processing model as a whole
+    expect(context.details).toContain(
+      "Music Assistant applies no normalization, crossfade, playback speed adjustment, or audio overlay.",
+    );
+  });
+
+  it("excludes source-handled processing from headroom reasons", () => {
+    const display = buildDisplay({
+      queue_processing: audioQueueProcessing({
+        pcm_format: makeFormat({
+          content_type: ContentType.PCM_F32LE,
+          codec_type: ContentType.PCM_F32LE,
+          bit_depth: 32,
+        }),
+        normalization: audioNormalizationDetails({
+          mode: VolumeNormalizationMode.SOURCE,
+        }),
+        crossfade_mode: CrossfadeMode.SOURCE,
+      }),
+      outputs: [
+        audioOutputDetails({
+          player_ids: ["kitchen"],
+          output_format: makeFormat(),
+          fidelity: audioFidelity({ bit_perfect: false }),
+          dsp: audioDSPDetails({ state: DSPState.ENABLED, output_gain: -3 }),
+        }),
+      ],
+    });
+
+    const headroom = display.processingStages[0];
+    expect(headroom.title).toBe("Processing headroom");
+    expect(headroom.details).toContain(
+      "Floating-point headroom is available for: DSP.",
+    );
+  });
+
   it("formats every numeric detail with the supplied locale", () => {
-    const audioFormat = makeFormat({
+    const format = makeFormat({
       content_type: ContentType.MP3,
       codec_type: ContentType.MP3,
       sample_rate: 44100,
       bit_rate: 1234,
     });
-    const chain: AudioProcessingChain = {
-      queue_processing: {
-        normalization: {
+    dependencies.expertMode = true;
+    const chain: Partial<AudioProcessingChain> = {
+      queue_processing: audioQueueProcessing({
+        normalization: audioNormalizationDetails({
           mode: VolumeNormalizationMode.DYNAMIC,
           measured_lufs: -12.5,
-        },
+        }),
         playback_speed: 1.25,
-      },
+      }),
       outputs: [
-        {
+        audioOutputDetails({
           player_ids: ["kitchen"],
-          dsp: {
+          dsp: audioDSPDetails({
             state: DSPState.ENABLED,
             input_gain: -1.5,
             output_gain: 2.25,
-          },
-          output_format: audioFormat,
-        },
+          }),
+          output_format: makeFormat({ sample_rate: 44100 }),
+        }),
       ],
     };
 
-    const english = buildDisplay(chain, audioFormat);
-    expect(english.inputStages[1].subtitleParts).toContain("44.1 kHz");
+    const english = buildDisplay(chain, format);
+    expect(english.outputPaths[0].stages.at(-1)?.subtitleParts).toContain(
+      "44.1 kHz",
+    );
     expect(english.inputStages[1].subtitleParts).toContain("1,234 kbps");
     expect(english.processingStages[0].details).toContain(
       "Measured loudness: -12.5 LUFS",
@@ -524,8 +1148,10 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     expect(english.outputPaths[0].stages[2].title).toBe("Output Gain (2.3 dB)");
 
     dependencies.locale = "de-DE";
-    const german = buildDisplay(chain, audioFormat);
-    expect(german.inputStages[1].subtitleParts).toContain("44,1 kHz");
+    const german = buildDisplay(chain, format);
+    expect(german.outputPaths[0].stages.at(-1)?.subtitleParts).toContain(
+      "44,1 kHz",
+    );
     expect(german.inputStages[1].subtitleParts).toContain("1.234 kbps");
     expect(german.processingStages[0].details).toContain(
       "Measured loudness: -12,5 LUFS",
@@ -535,22 +1161,197 @@ describe("buildAudioProcessingDetailsDisplay", () => {
     expect(german.outputPaths[0].stages[2].title).toBe("Output Gain (2,3 dB)");
   });
 
+  it.each([
+    {
+      label: "PCM",
+      format: {
+        content_type: ContentType.WAV,
+        codec_type: ContentType.PCM_S16LE,
+      },
+      input: "Lossless, uncompressed",
+      output: "Lossless, uncompressed",
+    },
+    {
+      label: "WAV without a codec",
+      format: {
+        content_type: ContentType.WAV,
+        codec_type: ContentType.UNKNOWN,
+      },
+      input: "Lossless, uncompressed",
+      output: "Lossless, uncompressed",
+    },
+    {
+      label: "FLAC",
+      format: { content_type: ContentType.FLAC, codec_type: ContentType.FLAC },
+      input: "Lossless, compressed",
+      output: "Lossless, compressed",
+    },
+    {
+      label: "ALAC",
+      format: { content_type: ContentType.M4A, codec_type: ContentType.ALAC },
+      input: "Lossless, compressed",
+      output: "Lossless, compressed",
+    },
+    {
+      label: "AAC",
+      format: { content_type: ContentType.M4A, codec_type: ContentType.AAC },
+      input: "Compressed",
+      output: "High quality, compressed",
+    },
+    {
+      label: "MP3",
+      format: {
+        content_type: ContentType.MP3,
+        codec_type: ContentType.UNKNOWN,
+      },
+      input: "Compressed",
+      output: "High quality, compressed",
+    },
+    {
+      label: "a container without a codec",
+      format: {
+        content_type: ContentType.OGG,
+        codec_type: ContentType.UNKNOWN,
+      },
+      input: "OGG",
+      output: "OGG",
+    },
+    {
+      label: "an unknown codec",
+      format: {
+        content_type: ContentType.UNKNOWN,
+        codec_type: ContentType.UNKNOWN,
+      },
+      input: "Unknown format",
+      output: "Unknown format",
+    },
+  ])("names $label by its quality level", ({ format, input, output }) => {
+    const audio = makeFormat(format);
+
+    const display = buildDisplay(
+      { outputs: [audioOutputDetails({ output_format: audio })] },
+      audio,
+    );
+
+    expect(display.inputStages[1].title).toBe(input);
+    expect(display.outputPaths[0].stages.at(-1)?.title).toBe(output);
+  });
+
+  it("keeps the unknown title for an output without a format", () => {
+    const display = buildDisplay({
+      outputs: [audioOutputDetails({ output_format: null })],
+    });
+
+    expect(display.outputPaths[0].stages.at(-1)?.title).toBe("Unknown format");
+  });
+
+  it("leaves the technical details of a format to its info popover", () => {
+    const format = makeFormat({ sample_rate: 44100 });
+
+    const display = buildDisplay(
+      { outputs: [audioOutputDetails({ output_format: format })] },
+      format,
+    );
+
+    for (const stage of [
+      display.inputStages[1],
+      display.outputPaths[0].stages.at(-1),
+    ]) {
+      expect(stage?.subtitleParts).toBeUndefined();
+      expect(stage?.details?.slice(0, 2)).toEqual([
+        "Codec: FLAC",
+        "Container: FLAC",
+      ]);
+    }
+  });
+
+  it("shows the samples of a lossless format under the level in expert mode", () => {
+    dependencies.expertMode = true;
+    const format = makeFormat({ sample_rate: 44100, bit_rate: 1411 });
+
+    const display = buildDisplay(
+      { outputs: [audioOutputDetails({ output_format: format })] },
+      format,
+    );
+
+    for (const stage of [
+      display.inputStages[1],
+      display.outputPaths[0].stages.at(-1),
+    ]) {
+      expect(stage).toMatchObject({
+        title: "Lossless, compressed",
+        subtitleParts: ["44.1 kHz", "16-bit", "Stereo"],
+      });
+    }
+  });
+
+  it("shows the codec and bit rate of a lossy format under the level in expert mode", () => {
+    dependencies.expertMode = true;
+    const format = makeFormat({
+      content_type: ContentType.MP3,
+      codec_type: ContentType.MP3,
+      sample_rate: 44100,
+      bit_rate: 320,
+    });
+
+    const display = buildDisplay(
+      { outputs: [audioOutputDetails({ output_format: format })] },
+      format,
+    );
+
+    expect(display.inputStages[1]).toMatchObject({
+      title: "Compressed",
+      subtitleParts: ["MP3", "320 kbps"],
+    });
+    expect(display.outputPaths[0].stages.at(-1)).toMatchObject({
+      title: "High quality, compressed",
+      subtitleParts: ["MP3", "320 kbps"],
+    });
+  });
+
+  it("names a lossy format without a bit rate by its codec alone in expert mode", () => {
+    dependencies.expertMode = true;
+    const format = makeFormat({
+      content_type: ContentType.M4A,
+      codec_type: ContentType.AAC,
+    });
+
+    expect(buildDisplay({}, format).inputStages[1]).toMatchObject({
+      title: "Compressed",
+      subtitleParts: ["AAC"],
+    });
+  });
+
+  it("keeps the codec as the title without a level in expert mode", () => {
+    dependencies.expertMode = true;
+    const format = makeFormat({
+      content_type: ContentType.OGG,
+      codec_type: ContentType.UNKNOWN,
+      sample_rate: 44100,
+    });
+
+    expect(buildDisplay({}, format).inputStages[1]).toMatchObject({
+      title: "OGG",
+      subtitleParts: ["44.1 kHz", "16-bit", "Stereo"],
+    });
+  });
+
   it("updates number formatting when the selected locale changes", async () => {
-    const chain = ref<AudioProcessingChain>({
-      queue_processing: { playback_speed: 1.25 },
-    });
-    const streamDetails = ref<StreamDetails>({
-      provider: "test",
-      item_id: "track-1",
-      audio_format: makeFormat(),
-      media_type: MediaType.TRACK,
-    });
+    const chain = ref<AudioProcessingChain>(
+      audioProcessingChain({
+        queue_processing: audioQueueProcessing({ playback_speed: 1.25 }),
+      }),
+    );
+    const details = ref<StreamDetails>(
+      streamDetails({
+        provider: "test",
+        item_id: "track-1",
+        audio_format: makeFormat(),
+      }),
+    );
     const harness = defineComponent({
       setup() {
-        const { processingStages } = useAudioProcessingDetails(
-          chain,
-          streamDetails,
-        );
+        const { processingStages } = useAudioProcessingDetails(chain, details);
         return () =>
           h(
             "span",
@@ -575,14 +1376,25 @@ describe("buildAudioProcessingDetailsDisplay", () => {
   });
 });
 
-function buildDisplay(chain: AudioProcessingChain, audioFormat = makeFormat()) {
-  const streamDetails: StreamDetails = {
-    provider: "test--instance",
-    item_id: "track-1",
-    audio_format: audioFormat,
-    media_type: MediaType.TRACK,
-  };
-  return buildAudioProcessingDetailsDisplay(chain, streamDetails, dependencies);
+function buildDisplay(
+  chain: Partial<AudioProcessingChain> = {},
+  format = makeFormat(),
+  crossfadeIntent?: CrossfadeMode,
+  queueId?: string,
+  container?: ItemMapping,
+) {
+  return buildAudioProcessingDetailsDisplay(
+    audioProcessingChain(chain),
+    streamDetails({
+      provider: "test--instance",
+      item_id: "track-1",
+      audio_format: format,
+    }),
+    dependencies,
+    crossfadeIntent,
+    queueId,
+    container,
+  );
 }
 
 function makePlayers(): AudioProcessingDetailsDependencies["players"] {
@@ -593,7 +1405,7 @@ function makePlayers(): AudioProcessingDetailsDependencies["players"] {
       provider: "sonos--main",
       active_output_protocol: "airplay-kitchen",
       output_protocols: [
-        makeOutputProtocol({ output_protocol_id: "airplay-kitchen" }),
+        outputProtocol({ output_protocol_id: "airplay-kitchen" }),
       ],
     },
     office: {
@@ -606,29 +1418,6 @@ function makePlayers(): AudioProcessingDetailsDependencies["players"] {
   };
 }
 
-function makeOutputProtocol(
-  overrides: Partial<OutputProtocol> = {},
-): OutputProtocol {
-  return {
-    output_protocol_id: "airplay-kitchen",
-    name: "AirPlay",
-    is_native: false,
-    protocol_domain: "airplay",
-    priority: 1,
-    available: true,
-    ...overrides,
-  };
-}
-
 function makeFormat(overrides: Partial<AudioFormat> = {}): AudioFormat {
-  return {
-    content_type: ContentType.FLAC,
-    codec_type: ContentType.FLAC,
-    sample_rate: 48000,
-    bit_depth: 16,
-    channels: 2,
-    output_format_str: "",
-    bit_rate: 0,
-    ...overrides,
-  };
+  return audioFormat({ sample_rate: 48000, bit_depth: 16, ...overrides });
 }

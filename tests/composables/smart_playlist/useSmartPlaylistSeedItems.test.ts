@@ -1,11 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockSetupDebouncedSearch } = vi.hoisted(() => ({
-  mockSetupDebouncedSearch: vi.fn(),
-}));
+const { mockSetupSubmitSearch } = await vi.hoisted(async () => {
+  const { ref } = await import("vue");
+  return {
+    mockSetupSubmitSearch: vi.fn((_options: unknown) => ({
+      submit: vi.fn(async () => {}),
+      isSubmitted: ref(false),
+    })),
+  };
+});
 
 vi.mock("@/composables/smart-playlist/useSmartPlaylistSearchHelpers", () => ({
-  setupDebouncedSearch: mockSetupDebouncedSearch,
+  setupSubmitSearch: mockSetupSubmitSearch,
 }));
 
 vi.mock("@/helpers/utils", () => ({
@@ -45,8 +51,10 @@ vi.mock("@/plugins/api", () => ({
 import api from "@/plugins/api";
 import type { MusicAssistantApi } from "@/plugins/api";
 import { useSmartPlaylistSeedItems } from "@/composables/smart-playlist/useSmartPlaylistSeedItems";
-import { MediaType, type Album, type Track } from "@/plugins/api/interfaces";
+import { album } from "../../fixtures/album";
+import { artist } from "../../fixtures/artist";
 import { providerMapping } from "../../fixtures/providerMapping";
+import { track } from "../../fixtures/track";
 
 interface SearchFnArg {
   searchFn: (q: string) => Promise<unknown[]>;
@@ -54,25 +62,56 @@ interface SearchFnArg {
 
 describe("useSmartPlaylistSeedItems", () => {
   beforeEach(() => {
-    mockSetupDebouncedSearch.mockClear();
+    mockSetupSubmitSearch.mockClear();
   });
 
   it("reports SIMILAR_TRACKS provider availability and wires four searches", () => {
     const seed = useSmartPlaylistSeedItems();
 
     expect(seed.hasSimilarTracksProvider.value).toBe(true);
-    expect(mockSetupDebouncedSearch).toHaveBeenCalledTimes(4);
+    expect(mockSetupSubmitSearch).toHaveBeenCalledTimes(4);
+  });
+
+  it("submitSearch submits only the active kind's search", () => {
+    const seed = useSmartPlaylistSeedItems();
+    const [trackSearch, artistSearch, albumSearch, playlistSearch] =
+      mockSetupSubmitSearch.mock.results.map((r) => r.value);
+
+    seed.activeKind.value = "album";
+    const done = seed.submitSearch();
+
+    expect(albumSearch.submit).toHaveBeenCalledTimes(1);
+    expect(done).toBe(albumSearch.submit.mock.results[0].value);
+    expect(trackSearch.submit).not.toHaveBeenCalled();
+    expect(artistSearch.submit).not.toHaveBeenCalled();
+    expect(playlistSearch.submit).not.toHaveBeenCalled();
+  });
+
+  it("isSearchSubmitted follows the active kind's search", () => {
+    const seed = useSmartPlaylistSeedItems();
+    const albumSearch = mockSetupSubmitSearch.mock.results[2].value;
+
+    seed.activeKind.value = "album";
+    expect(seed.isSearchSubmitted.value).toBe(false);
+
+    albumSearch.isSubmitted.value = true;
+    expect(seed.isSearchSubmitted.value).toBe(true);
+
+    seed.activeKind.value = "track";
+    expect(seed.isSearchSubmitted.value).toBe(false);
+
+    seed.activeKind.value = "album";
+    expect(seed.isSearchSubmitted.value).toBe(true);
   });
 
   it("addSeedFromSearch picks a SIMILAR_TRACKS-capable mapping URI and clears search state", () => {
     const seed = useSmartPlaylistSeedItems();
 
     seed.trackSearch.value = "query";
-    seed.trackResults.value = [{ item_id: "x" } as unknown as Track];
+    seed.trackResults.value = [track()];
 
     const added = seed.addSeedFromSearch(
-      {
-        item_id: "fallback-track-id",
+      track({
         provider_mappings: [
           providerMapping({
             item_id: "lib-1",
@@ -85,9 +124,9 @@ describe("useSmartPlaylistSeedItems", () => {
             provider_domain: "spotify",
           }),
         ],
-        artists: [{ name: "Artist" }],
+        artists: [artist({ name: "Artist" })],
         name: "Song",
-      } as unknown as Track,
+      }),
       "track",
     );
 
@@ -108,8 +147,9 @@ describe("useSmartPlaylistSeedItems", () => {
     const seed = useSmartPlaylistSeedItems();
 
     const added = seed.addSeedFromSearch(
-      {
+      album({
         item_id: "62",
+        uri: "library://album/62",
         provider_mappings: [
           providerMapping({
             item_id: "tidal-album",
@@ -117,9 +157,9 @@ describe("useSmartPlaylistSeedItems", () => {
             provider_domain: "tidal",
           }),
         ],
-        artists: [{ name: "RAM" }],
+        artists: [artist({ name: "RAM" })],
         name: "One Last Call",
-      } as unknown as Album,
+      }),
       "album",
     );
 
@@ -191,12 +231,12 @@ describe("useSmartPlaylistSeedItems", () => {
     it("returns library/streaming results when a provider supplies SIMILAR_TRACKS", async () => {
       useSmartPlaylistSeedItems();
       const trackSearchFn = (
-        mockSetupDebouncedSearch.mock.calls[0][0] as SearchFnArg
+        mockSetupSubmitSearch.mock.calls[0][0] as SearchFnArg
       ).searchFn;
 
       vi.mocked(api.search).mockResolvedValueOnce({
         tracks: [
-          trackFixture({
+          track({
             item_id: "lib-1",
             name: "Library Track",
             provider_mappings: [
@@ -235,7 +275,7 @@ describe("useSmartPlaylistSeedItems", () => {
       };
       useSmartPlaylistSeedItems();
       const trackSearchFn = (
-        mockSetupDebouncedSearch.mock.calls.at(-1)![0] as SearchFnArg
+        mockSetupSubmitSearch.mock.calls.at(-1)![0] as SearchFnArg
       ).searchFn;
 
       const results = await trackSearchFn("anything");
@@ -245,21 +285,3 @@ describe("useSmartPlaylistSeedItems", () => {
     });
   });
 });
-
-function trackFixture(overrides: Partial<Track> = {}): Track {
-  return {
-    item_id: "1",
-    provider: "library",
-    name: "Track",
-    uri: "library://track/1",
-    is_playable: true,
-    media_type: MediaType.TRACK,
-    provider_mappings: [],
-    metadata: {},
-    favorite: false,
-    duration: 200,
-    artists: [],
-    album: null,
-    ...overrides,
-  };
-}

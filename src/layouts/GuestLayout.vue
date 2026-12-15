@@ -14,7 +14,10 @@
         alt="Music Assistant"
         class="h-6 w-auto justify-self-center opacity-85"
       />
-      <div class="justify-self-end">
+      <div class="flex items-center gap-1 justify-self-end">
+        <!-- Pages can add their own top-bar actions here, such as the quiz's
+             headphones toggle. -->
+        <div id="guest-header-actions" class="contents"></div>
         <DropdownMenu>
           <DropdownMenuTrigger as-child>
             <Button
@@ -76,9 +79,13 @@
         </DropdownMenu>
       </div>
     </header>
-    <main class="min-h-0 flex-1 overflow-y-auto">
+    <main class="guest-layout-content min-h-0 flex-1 overflow-y-auto">
       <router-view />
     </main>
+    <!-- accepting an update is what hands a tab over to a new service worker, so
+         a guest session needs the prompt as much as the app does. It renders
+         fixed to the viewport, which the layout above it does not box in. -->
+    <ReloadPrompt />
   </div>
 </template>
 
@@ -104,17 +111,18 @@ import {
   useGuestEntryResolver,
 } from "@/composables/guest/useGuestEntryResolver";
 import {
+  isDark,
   isThemePreference,
   THEME_PREFERENCES,
   useThemePreference,
 } from "@/composables/useThemePreference";
+import ReloadPrompt from "@/layouts/default/ReloadPrompt.vue";
 import { authManager } from "@/plugins/auth";
 import { $t } from "@/plugins/i18n";
 import { store } from "@/plugins/store";
 import { ArrowLeft, LogOut, Palette, UserRound } from "@lucide/vue";
 import { computed, provide } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { useTheme } from "vuetify";
 
 const { state } = useGuestEntryResolver();
 provide(guestEntryStateKey, state);
@@ -135,9 +143,8 @@ const menuLabel = computed(() =>
 const userInitial = computed(() => menuLabel.value.charAt(0).toUpperCase());
 
 const { themePreference, setGuestThemePreference } = useThemePreference();
-const theme = useTheme();
 const logoSrc = computed(() =>
-  theme.current.value.dark
+  isDark.value
     ? new URL("@/assets/logo/logo.svg", import.meta.url).href
     : new URL("@/assets/logo/logo-dark.svg", import.meta.url).href,
 );
@@ -161,9 +168,15 @@ function returnToHostPanel(): void {
 
 <style scoped>
 .guest-layout-header {
-  height: calc(3rem + env(safe-area-inset-top, 0px));
-  padding: env(safe-area-inset-top, 0px)
-    calc(0.5rem + env(safe-area-inset-right, 0px)) 0
-    calc(0.5rem + env(safe-area-inset-left, 0px));
+  height: calc(3rem + var(--device-inset-top));
+  padding: var(--device-inset-top) calc(0.5rem + var(--device-inset-right)) 0
+    calc(0.5rem + var(--device-inset-left));
+}
+
+.guest-layout-content {
+  box-sizing: border-box;
+  padding-right: var(--device-inset-right);
+  padding-bottom: var(--device-inset-bottom);
+  padding-left: var(--device-inset-left);
 }
 </style>

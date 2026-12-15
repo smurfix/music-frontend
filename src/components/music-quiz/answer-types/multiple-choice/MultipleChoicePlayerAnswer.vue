@@ -1,27 +1,26 @@
 <template>
   <template v-if="state.phase === 'answering'">
-    <div class="flex flex-col items-center gap-2">
-      <MusicQuizCountdown
-        :size="132"
-        :fraction="remainingFraction"
-        :label="remainingLabel || '…'"
-      />
-      <p class="text-lg font-bold">
+    <template v-if="canAnswerRound">
+      <p class="text-center text-lg font-bold">
         {{ $t("providers.music_quiz.choose_answer") }}
       </p>
-    </div>
-    <MultipleChoiceGrid
-      :suggestions="currentRound.suggestions"
-      :disabled="busy || !!state.you.answer"
-      :selected-suggestion-id="state.you.answer?.suggestion_id ?? null"
-      @select="submit"
-    />
-    <p
-      v-if="state.you.answer"
-      class="text-muted-foreground text-center"
-      role="status"
-    >
-      {{ $t("providers.music_quiz.answered") }}
+      <MultipleChoicePlayerGrid
+        :suggestions="currentRound.suggestions"
+        :disabled="busy || !!state.you.answer"
+        :selected-suggestion-id="state.you.answer?.suggestion_id ?? null"
+        @select="submit"
+      />
+      <p
+        v-if="state.you.answer"
+        class="text-primary flex items-center justify-center gap-2 text-center font-semibold"
+        role="status"
+      >
+        <Lock class="size-4" aria-hidden="true" />
+        {{ lockedInText }}
+      </p>
+    </template>
+    <p v-else class="text-muted-foreground text-center" role="status">
+      {{ $t("providers.music_quiz.waiting_for_next") }}
     </p>
     <MultipleChoiceProgress
       :statuses="roundPlayerStatuses"
@@ -29,29 +28,14 @@
     />
   </template>
 
-  <template v-else-if="state.phase === 'reveal'">
-    <div
-      v-if="state.you.answer?.correct"
-      class="flex items-center justify-center gap-2 rounded-md bg-green-500/15 py-2 font-semibold text-green-600 dark:text-green-400"
-      role="status"
-    >
-      <CircleCheck class="size-5" />
-      {{ $t("providers.music_quiz.correct") }}
-      <span>+{{ state.you.answer.points ?? 0 }}</span>
-    </div>
-    <div
-      v-else
-      class="text-destructive flex items-center justify-center gap-2 rounded-md bg-red-500/10 py-2 font-semibold"
-      role="status"
-    >
-      <CircleX class="size-5" />
-      {{
-        state.you.answer
-          ? $t("providers.music_quiz.incorrect")
-          : $t("providers.music_quiz.no_answer_submitted")
-      }}
-    </div>
-  </template>
+  <!-- Otherwise the round result banner above says how the answer went. -->
+  <p
+    v-else-if="state.phase === 'reveal' && !canAnswerRound"
+    class="text-muted-foreground text-center"
+    role="status"
+  >
+    {{ $t("providers.music_quiz.waiting_for_next") }}
+  </p>
 </template>
 
 <script setup lang="ts">
@@ -59,17 +43,15 @@ import type {
   MusicQuizPlayerAnswerAdapterEmits,
   MusicQuizPlayerAnswerAdapterProps,
 } from "@/components/music-quiz/adapter_contracts";
-import MultipleChoiceGrid from "@/components/music-quiz/answer-types/multiple-choice/MultipleChoiceGrid.vue";
+import MultipleChoicePlayerGrid from "@/components/music-quiz/answer-types/multiple-choice/MultipleChoicePlayerGrid.vue";
 import MultipleChoiceProgress from "@/components/music-quiz/answer-types/multiple-choice/MultipleChoiceProgress.vue";
-import MusicQuizCountdown from "@/components/music-quiz/MusicQuizCountdown.vue";
 import type {
   MusicQuizMultipleChoicePersonalizedState,
   MusicQuizMultipleChoiceRound,
 } from "@/composables/music-quiz/useMusicQuiz";
-import { useMusicQuizAnswerDeadline } from "@/composables/music-quiz/useMusicQuizAnswerDeadline";
 import { getMusicQuizRoundPlayers } from "@/helpers/music_quiz";
 import { $t } from "@/plugins/i18n";
-import { CircleCheck, CircleX } from "@lucide/vue";
+import { Lock } from "@lucide/vue";
 import { computed } from "vue";
 
 const props =
@@ -82,16 +64,21 @@ const props =
 const emit =
   defineEmits<MusicQuizPlayerAnswerAdapterEmits<"multiple_choice">>();
 
+const canAnswerRound = computed(
+  () => props.state.you.active_from_round <= props.currentRound.round_index,
+);
 const roundPlayerStatuses = computed(() =>
   getMusicQuizRoundPlayers(props.state.players, props.currentRound.round_index),
 );
 const answeredCount = computed(
   () => roundPlayerStatuses.value.filter((player) => player.answered).length,
 );
-const { remainingLabel, remainingFraction } = useMusicQuizAnswerDeadline({
-  active: () => props.state.phase === "answering",
-  deadline: () => props.currentRound.deadline,
-  duration: () => props.state.answer_duration,
+
+const lockedInText = computed(() => {
+  const waiting = roundPlayerStatuses.value.length - answeredCount.value;
+  return waiting > 0
+    ? $t("providers.music_quiz.locked_in_waiting", [waiting])
+    : $t("providers.music_quiz.locked_in_everyone");
 });
 
 function submit(suggestionId: string) {

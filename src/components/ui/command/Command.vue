@@ -12,6 +12,7 @@ const props = withDefaults(
   {
     modelValue: "",
     class: undefined,
+    highlightOnHover: true,
   },
 );
 
@@ -93,6 +94,6 @@ provideCommandContext({
       )
     "
   >
-    <slot></slot>
+    <slot />
   </ListboxRoot>
 </template>

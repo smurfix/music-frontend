@@ -1,8 +1,6 @@
 import { ConfigEntryType, type ConfigEntry } from "@/plugins/api/interfaces";
 
 export const UI_ENTRY_TYPE = {
-  // the injected DSP entry carries key `dsp_settings` and this as its type
-  DSP_SETTINGS_LINK: "dsp_settings_link",
   HASS_CONTROL_PICKER: "hass_control_picker",
 } as const;
 
@@ -94,7 +92,9 @@ type DependencyFields = Pick<
 
 // the fields a required-value check reads, on top of the dependency fields it also evaluates
 type ValidationFields = DependencyFields &
-  Pick<ConfigEntry, "required" | "default_value"> & { type: ConfigEntryUIType };
+  Pick<ConfigEntry, "required" | "default_value" | "read_only" | "hidden"> & {
+    type: ConfigEntryUIType;
+  };
 
 /**
  * Whether `entry` should be disabled because its `depends_on` dependency is unmet
@@ -127,62 +127,45 @@ export const isEntryDisabled = (
  * Whether every required entry in `entries` holds something to submit.
  *
  * An entry counts as satisfied by its own value or by a default the server will fall
- * back to. Two kinds never block a submission: {@link VALUELESS_ENTRY_TYPES}, which hold
- * nothing to give, and those {@link isEntryDisabled} gates behind an unmet dependency —
- * including a dependency naming a key that is not on the form, which is unsatisfiable
- * by definition.
+ * back to. Entries the user can not fill in never block a submission:
+ * {@link VALUELESS_ENTRY_TYPES}, which hold nothing to give, read-only and hidden
+ * entries, those `isShown` leaves out (such as advanced entries while they are hidden),
+ * and those {@link isEntryDisabled} gates behind an unmet dependency — including a
+ * dependency naming a key that is not on the form, which is unsatisfiable by definition.
  */
-export const allRequiredValuesPresent = (
-  entries: readonly ValidationFields[],
+export const allRequiredValuesPresent = <T extends ValidationFields>(
+  entries: readonly T[],
+  isShown: (entry: T) => boolean = () => true,
 ): boolean =>
   entries.every(
     (entry) =>
       !entry.required ||
       VALUELESS_ENTRY_TYPES.includes(entry.type) ||
+      !!entry.read_only ||
+      !!entry.hidden ||
+      !isShown(entry) ||
       isEntryDisabled(entry, entries) ||
       !isNullOrUndefined(entry.value) ||
       !isNullOrUndefined(entry.default_value),
   );
 
+/**
+ * Whether `entries` holds anything the advanced settings toggle would reveal.
+ *
+ * A config without advanced entries has no use for the toggle, so the settings
+ * screens leave it out entirely.
+ */
+export const hasAdvancedEntries = (
+  entries: readonly Pick<ConfigEntry, "advanced" | "hidden">[],
+): boolean => entries.some((entry) => entry.advanced && !entry.hidden);
+
 export const isInjected = (e: ConfigEntryUI): e is InjectedConfigEntry =>
   (e as InjectedConfigEntry).injected === true;
-
-export const isDspLinkEntry = (
-  e: ConfigEntryUI,
-): e is InjectedConfigEntry & {
-  type: typeof UI_ENTRY_TYPE.DSP_SETTINGS_LINK;
-} => isInjected(e) && e.type === UI_ENTRY_TYPE.DSP_SETTINGS_LINK;
 
 export const isHassControlPickerEntry = (
   e: ConfigEntryUI,
 ): e is HassControlPickerEntry =>
   isInjected(e) && e.type === UI_ENTRY_TYPE.HASS_CONTROL_PICKER;
-
-/**
- * Merges a freshly fetched set of config entries into the entries currently
- * on screen after a PROVIDERS_UPDATED refresh.
- *
- * `incoming` wins for everything about an entry's definition (options,
- * read_only, whether it exists at all), since that's what the server just
- * told us is current. `current` wins for `value`, so a refresh never
- * discards something the user typed but hasn't saved yet.
- *
- * Every returned entry is a fresh object, so the form is free to keep editing
- * them in place without reaching back into either argument.
- */
-export const mergeConfigEntries = (
-  current: Record<string, ConfigEntry>,
-  incoming: Record<string, ConfigEntry>,
-): Record<string, ConfigEntry> => {
-  const merged: Record<string, ConfigEntry> = {};
-  for (const [key, incomingEntry] of Object.entries(incoming)) {
-    const currentEntry = current[key];
-    merged[key] = currentEntry
-      ? { ...incomingEntry, value: currentEntry.value }
-      : { ...incomingEntry };
-  }
-  return merged;
-};
 
 /**
  * Merges the entries a config action returned into the ones currently on screen.

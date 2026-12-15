@@ -32,7 +32,7 @@ import {
 } from "@/composables/useHoldToOpenMenu";
 import { useListDragReorder } from "@/composables/useListDragReorder";
 import {
-  getShortcutUri,
+  findPinnedUriForItem,
   reorderShortcutStandalone,
   useShortcuts,
   type ShortcutItem,
@@ -164,7 +164,10 @@ const {
     const source = pinnedItems.value[from];
     const target = pinnedItems.value[to];
     if (!source || !target) return;
-    reorderShortcutStandalone(getShortcutUri(source), getShortcutUri(target));
+    const sourceUri = findPinnedUriForItem(source);
+    const targetUri = findPinnedUriForItem(target);
+    if (!sourceUri || !targetUri) return;
+    reorderShortcutStandalone(sourceUri, targetUri);
   },
 });
 
@@ -193,12 +196,13 @@ const draggedItem = computed(() =>
                 <SidebarMenuSkeleton :show-icon="true" />
               </SidebarMenuItem>
             </template>
-            <!-- Pinned shortcuts -->
+            <!-- Pinned shortcuts. The row gutter would skew the centred icon
+                 rail, so it lifts when collapsed. -->
             <SidebarMenuItem
               v-for="({ item, url }, index) in pinnedItemsWithUrls"
               :key="item.uri"
               v-hold="(e: Event) => onHold(e, item)"
-              class="mr-1.5"
+              class="mr-1.5 group-data-[collapsible=icon]:mr-0"
               :class="{
                 'shortcut-item': editMode,
                 'shortcut-item-dragging': draggingIndex === index,
@@ -324,10 +328,6 @@ const draggedItem = computed(() =>
   color: inherit !important;
 }
 
-:deep(a:visited) {
-  color: inherit !important;
-}
-
 /* Override AppSidebar global padding for image-based items */
 :deep([data-sidebar="menu-button"].shortcut-button) {
   /* explicit height (not auto) so transition-[height] can animate */
@@ -338,7 +338,7 @@ const draggedItem = computed(() =>
 
 /* Make room for the drag handle on the left while editing */
 :deep([data-sidebar="menu-button"].shortcut-button-editing) {
-  margin-left: 1.5rem !important;
+  margin-left: 1.875rem !important;
   cursor: default;
 }
 
@@ -367,12 +367,10 @@ const draggedItem = computed(() =>
   margin-right: 0;
 }
 
-/* The fallback icon renders as a direct-child <svg>, which AppSidebar's global
-   `[data-sidebar="menu-button"] > svg { width: 1.6rem !important }` rule (meant
-   for nav icons) shrinks — making icon-only shortcuts indent their label
-   differently from image ones. Match the image thumb size. `!important` plus
-   the extra .shortcut-thumb class (higher specificity) is required to beat that
-   global rule across its height breakpoints. */
+/* The fallback icon renders as a direct-child <svg>, which the menu button
+   sizes and AppSidebar spaces as a nav icon. Match the image thumb instead, so
+   icon-only shortcuts indent their label like image ones; `!important` plus the
+   extra .shortcut-thumb class is needed to beat those rules. */
 :deep([data-sidebar="menu-button"] > svg.shortcut-thumb) {
   width: 2rem !important;
   height: 2rem !important;
@@ -436,9 +434,10 @@ const draggedItem = computed(() =>
   opacity: 0.35;
 }
 
+/* same column as the menu items' handles in NavMain */
 .shortcut-drag-handle {
   position: absolute;
-  left: 0.25rem;
+  left: 0.75rem;
   top: 50%;
   transform: translateY(-50%);
   z-index: 1;

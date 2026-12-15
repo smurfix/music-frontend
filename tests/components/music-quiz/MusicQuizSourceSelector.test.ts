@@ -1,9 +1,11 @@
 import MediaSearch from "@/components/MediaSearch.vue";
 import MusicQuizSourceSelector from "@/components/music-quiz/MusicQuizSourceSelector.vue";
-import { MediaType, type Playlist } from "@/plugins/api/interfaces";
+import type { Genre, Playlist } from "@/plugins/api/interfaces";
 import { flushPromises, mount } from "@vue/test-utils";
 import { nextTick } from "vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { genre } from "../../fixtures/genre";
+import { playlist } from "../../fixtures/playlist";
 
 vi.mock("@/components/MediaSearch.vue", async () => {
   const { defineComponent } = await import("vue");
@@ -15,6 +17,10 @@ vi.mock("@/components/MediaSearch.vue", async () => {
         inputId: {
           type: String,
           required: true,
+        },
+        excludeUris: {
+          type: Array,
+          default: () => [],
         },
       },
       emits: ["select"],
@@ -38,6 +44,21 @@ describe("MusicQuizSourceSelector", () => {
 
     expect(wrapper.classes()).toContain("md:grid-cols-2");
     expect(wrapper.classes()).not.toContain("lg:grid-cols-2");
+  });
+
+  it("emits a playlist and a genre together and hides them from the search", async () => {
+    const wrapper = mountSelector();
+    const sources = [
+      createPlaylist("Test playlist", 1),
+      genre({ uri: "genre:rock", name: "Rock" }),
+    ];
+    await selectSources(wrapper, sources);
+
+    const uris = ["library://playlist/1", "genre:rock"];
+    expect(wrapper.emitted("update:modelValue")?.at(-1)).toEqual([uris]);
+    expect(wrapper.getComponent(MediaSearch).props("excludeUris")).toEqual(
+      uris,
+    );
   });
 
   it.each([
@@ -115,7 +136,7 @@ function mountSelector() {
 
 async function selectSources(
   wrapper: ReturnType<typeof mountSelector>,
-  sources: Playlist[],
+  sources: Array<Playlist | Genre>,
 ) {
   const mediaSearch = wrapper.getComponent(MediaSearch);
   for (const source of sources) {
@@ -131,19 +152,5 @@ function getRemoveButtons(wrapper: ReturnType<typeof mountSelector>) {
 }
 
 function createPlaylist(name: string, index: number): Playlist {
-  return {
-    item_id: String(index),
-    provider: "library",
-    name,
-    uri: `library://playlist/${index}`,
-    is_playable: true,
-    media_type: MediaType.PLAYLIST,
-    provider_mappings: [],
-    metadata: {},
-    favorite: false,
-    owner: "",
-    is_editable: false,
-    supported_mediatypes: [MediaType.TRACK],
-    is_dynamic: false,
-  };
+  return playlist({ name, uri: `library://playlist/${index}` });
 }

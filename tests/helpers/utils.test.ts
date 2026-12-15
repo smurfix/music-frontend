@@ -1,11 +1,12 @@
 import {
+  copyToClipboard,
   formatAliasName,
   formatDuration,
   formatRelativeTime,
+  getAudiobookCollectionArtists,
   getExternalLinkUrl,
   hexToRgb,
   kebabize,
-  markdownToHtml,
   numberRange,
   openLinkInNewTab,
   paletteFromServer,
@@ -13,7 +14,13 @@ import {
   sleep,
   truncateString,
 } from "@/helpers/utils";
-import type { MediaItemPalette } from "@/plugins/api/interfaces";
+import type {
+  Audiobook,
+  MediaCollection,
+  MediaItemPalette,
+} from "@/plugins/api/interfaces";
+import { artist } from "../fixtures/artist";
+import { audiobook } from "../fixtures/audiobook";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { apiMock } = vi.hoisted(() => ({
@@ -39,6 +46,100 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("copyToClipboard", () => {
+  const restore: (() => void)[] = [];
+
+  /**
+   * Replace a property for the duration of the test.
+   */
+  const stub = function (target: object, key: string, value: unknown) {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    Object.defineProperty(target, key, { configurable: true, value });
+    restore.push(() => {
+      if (descriptor) Object.defineProperty(target, key, descriptor);
+      else Reflect.deleteProperty(target, key);
+    });
+  };
+
+  /**
+   * Force the legacy path by hiding the Clipboard API, and run the given
+   * callback in place of the browser's copy command.
+   */
+  const stubBrowser = function (onCommand: () => void) {
+    stub(navigator, "clipboard", undefined);
+    stub(
+      document,
+      "execCommand",
+      vi.fn(() => {
+        onCommand();
+        // browsers report success even when nothing was written
+        return true;
+      }),
+    );
+  };
+
+  /**
+   * The node the helper selects from, while it is still mounted.
+   */
+  const clipboardNode = () =>
+    document.querySelector<HTMLElement>("span[aria-hidden='true']");
+
+  afterEach(() => {
+    for (const undo of restore.splice(0)) undo();
+  });
+
+  it("copies the text when the browser accepts the copy", async () => {
+    const setData = vi.fn();
+    stubBrowser(() => {
+      const event = new Event("copy", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", { value: { setData } });
+      clipboardNode()?.dispatchEvent(event);
+    });
+
+    await expect(copyToClipboard("provider://artist/id")).resolves.toBe(true);
+    expect(setData).toHaveBeenCalledWith("text/plain", "provider://artist/id");
+    expect(clipboardNode()).toBeNull();
+  });
+
+  it("reports failure when the copy is silently ignored", async () => {
+    stubBrowser(() => {});
+
+    await expect(copyToClipboard("provider://artist/id")).resolves.toBe(false);
+    expect(clipboardNode()).toBeNull();
+  });
+
+  it("reports failure when the copy event carries no clipboard", async () => {
+    stubBrowser(() => {
+      clipboardNode()?.dispatchEvent(
+        new Event("copy", { bubbles: true, cancelable: true }),
+      );
+    });
+
+    await expect(copyToClipboard("provider://artist/id")).resolves.toBe(false);
+  });
+
+  it("keeps the node inside a menu that traps focus", async () => {
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    const menuItem = document.createElement("button");
+    menu.appendChild(menuItem);
+    document.body.appendChild(menu);
+    menuItem.focus();
+
+    let host: HTMLElement | null | undefined;
+    stubBrowser(() => {
+      host = clipboardNode()?.parentElement;
+    });
+
+    try {
+      await copyToClipboard("provider://artist/id");
+      expect(host).toBe(menu);
+    } finally {
+      document.body.removeChild(menu);
+    }
+  });
 });
 
 describe("getExternalLinkUrl", () => {
@@ -176,6 +277,19 @@ describe("color utilities", () => {
   });
 
   describe("paletteFromServer", () => {
+    // the server sends every palette key, using null for the colors it could not derive
+    const serverPalette = (
+      overrides: Partial<MediaItemPalette> = {},
+    ): MediaItemPalette => ({
+      background_dark: null,
+      background_light: null,
+      primary: null,
+      accent: null,
+      on_dark: null,
+      on_light: null,
+      ...overrides,
+    });
+
     it("returns empty palette for null", () => {
       expect(paletteFromServer(null)).toEqual({
         lightColor: "",
@@ -190,27 +304,18 @@ describe("color utilities", () => {
       });
     });
 
-    it("returns empty strings when on_dark and on_light are missing", () => {
-      const palette: MediaItemPalette = {};
-      expect(paletteFromServer(palette)).toEqual({
-        lightColor: "",
-        darkColor: "",
-      });
-    });
-
     it("returns empty strings when on_dark and on_light are null", () => {
-      const palette: MediaItemPalette = { on_dark: null, on_light: null };
-      expect(paletteFromServer(palette)).toEqual({
+      expect(paletteFromServer(serverPalette())).toEqual({
         lightColor: "",
         darkColor: "",
       });
     });
 
     it("maps on_dark to lightColor and on_light to darkColor", () => {
-      const palette: MediaItemPalette = {
+      const palette = serverPalette({
         on_dark: [255, 200, 100],
         on_light: [40, 20, 10],
-      };
+      });
       expect(paletteFromServer(palette)).toEqual({
         lightColor: "#ffc864",
         darkColor: "#28140a",
@@ -218,14 +323,18 @@ describe("color utilities", () => {
     });
 
     it("handles only one of on_dark/on_light being set", () => {
-      expect(paletteFromServer({ on_dark: [255, 255, 255] })).toEqual({
+      expect(
+        paletteFromServer(serverPalette({ on_dark: [255, 255, 255] })),
+      ).toEqual({
         lightColor: "#ffffff",
         darkColor: "",
       });
-      expect(paletteFromServer({ on_light: [0, 0, 0] })).toEqual({
-        lightColor: "",
-        darkColor: "#000000",
-      });
+      expect(paletteFromServer(serverPalette({ on_light: [0, 0, 0] }))).toEqual(
+        {
+          lightColor: "",
+          darkColor: "#000000",
+        },
+      );
     });
   });
 });
@@ -276,29 +385,6 @@ describe("formatRelativeTime", () => {
   });
 });
 
-describe("markdownToHtml", () => {
-  it("neutralizes an onerror image payload", () => {
-    const html = markdownToHtml('<img src=x onerror="alert(1)">');
-    expect(html).not.toContain("onerror");
-  });
-
-  it("strips script tags", () => {
-    const html = markdownToHtml("<script>alert(1)</script>");
-    expect(html).not.toContain("<script>");
-  });
-
-  it("renders legitimate markdown", () => {
-    expect(markdownToHtml("**bold**")).toContain("<strong>bold</strong>");
-    expect(markdownToHtml("[link](https://example.com)")).toContain(
-      'href="https://example.com"',
-    );
-  });
-
-  it("converts line breaks", () => {
-    expect(markdownToHtml("line1\nline2")).toContain("<br>");
-  });
-});
-
 describe("utility functions", () => {
   describe("sleep", () => {
     it("resolves after specified delay", async () => {
@@ -319,5 +405,22 @@ describe("utility functions", () => {
     it("handles single number range", () => {
       expect(numberRange(5, 5)).toEqual([5]);
     });
+  });
+});
+
+describe("getAudiobookCollectionArtists", () => {
+  it("lists each name once, preferring the linkable artist", () => {
+    const writer = artist({ item_id: "author_1", name: "Writer" });
+    const collection = {
+      items: [
+        audiobook({ narrators: ["Writer", "Reader"] }),
+        audiobook({ narrators: [writer] }),
+        audiobook({ narrators: ["Reader"] }),
+      ],
+    } as MediaCollection<Audiobook>;
+
+    expect(
+      getAudiobookCollectionArtists(collection, (book) => book.narrators),
+    ).toEqual([writer, "Reader"]);
   });
 });

@@ -1,11 +1,15 @@
 <template>
   <Card
     v-hold="onHold"
-    class="justify-center gap-0 rounded-lg p-2 shadow-none transition-colors"
+    class="relative justify-center gap-0 rounded-lg p-2 shadow-none transition-colors"
     :class="{
       'border-primary bg-primary/15': player.player_id === store.activePlayerId,
+      'ring-primary/50 ring-1':
+        showSelectedIndicator && player.player_id === store.activePlayerId,
       'opacity-80':
-        !player.needs_setup && player.playback_state === PlaybackState.IDLE,
+        !stackMediaDetails &&
+        !player.needs_setup &&
+        player.playback_state === PlaybackState.IDLE,
       'opacity-60': !player.needs_setup && player.powered === false,
       'opacity-40': !player.available && !player.needs_setup,
     }"
@@ -14,107 +18,124 @@
     @touchstart.passive="onTouchStart"
   >
     <div class="flex min-w-0 items-center gap-1">
-      <button
-        type="button"
-        class="player-select-action focus-visible:ring-ring flex min-w-0 flex-1 rounded-md text-left outline-none focus-visible:ring-2"
-        :disabled="!player.available && !player.needs_setup"
-        @click="emit('click', player)"
-      >
-        <span class="sr-only">{{ $t("tooltip.select_player") }}: </span>
-        <div
-          class="player-card-main flex min-w-0 flex-1"
-          :class="
-            useStackedMediaLayout ? 'flex-col gap-1.5' : 'items-center gap-3'
+      <div class="relative flex min-w-0 flex-1">
+        <button
+          type="button"
+          class="player-select-action focus-visible:ring-ring absolute inset-0 z-0 rounded-md text-left outline-none focus-visible:ring-2"
+          :disabled="
+            (!player.available && !player.needs_setup) || isInformationalSource
           "
+          @click="emit('click', player)"
         >
-          <PlayerCardTitle
-            v-if="useStackedMediaLayout"
-            :player-name="getPlayerName(player, 27)"
-            :member-names="groupMemberNames"
-          >
-            <PlayerDeviceBadge v-if="isBuiltinPlayer(player)" />
-          </PlayerCardTitle>
+          <span class="sr-only">
+            {{
+              player.needs_setup
+                ? $t("configure_player")
+                : isInformationalSource
+                  ? $t("player_type.source")
+                  : $t("tooltip.select_player")
+            }}:
+            {{ accessiblePlayerLabel }}
+            <template v-if="player.needs_setup">
+              . {{ setupReason ?? $t("settings.setup_required") }}
+            </template>
+            <template v-else-if="playerStatus">
+              . {{ $t(playerStatus) }}
+            </template>
+          </span>
+        </button>
+        <div
+          class="player-card-main pointer-events-none relative z-[1] flex min-w-0 flex-1 items-center gap-3"
+        >
           <div
-            class="player-card-media-row"
-            :class="
-              useStackedMediaLayout
-                ? 'flex min-w-0 items-center gap-3'
-                : 'contents'
-            "
+            class="bg-muted flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-md"
           >
-            <div
-              class="bg-muted flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-md"
-            >
-              <img
-                v-if="artworkUrl"
-                :src="artworkUrl"
-                alt=""
-                class="size-full object-cover"
-                loading="lazy"
-                @error="artworkFailed = true"
-              />
-              <PlayerIcon
-                v-else
-                :icon="player.icon"
-                :grouped="
-                  player.type === PlayerType.PLAYER &&
-                  player.group_members.some(
-                    (playerId) => playerId !== player.player_id,
-                  )
-                "
-                :size="24"
-                class="opacity-80"
-              />
-            </div>
+            <img
+              v-if="artworkUrl"
+              :src="artworkUrl"
+              alt=""
+              class="size-full object-cover"
+              loading="lazy"
+              @error="artworkFailed = true"
+            />
+            <PlayerIcon
+              v-else
+              :icon="player.icon"
+              :grouped="
+                isSpeakerPlayer(player) &&
+                player.group_members.some(
+                  (playerId) => playerId !== player.player_id,
+                )
+              "
+              :size="24"
+              class="opacity-80"
+            />
+          </div>
 
-            <div class="min-w-0 flex-1 py-0.5">
-              <PlayerCardTitle
-                v-if="!useStackedMediaLayout"
-                :player-name="getPlayerName(player, 27)"
-                :member-names="groupMemberNames"
+          <div class="min-w-0 flex-1 py-0.5">
+            <PlayerCardTitle
+              :player-name="getPlayerDisplayName(player)"
+              :synced-count="cardSyncedCount"
+              :selected="isSelectedPlayer"
+            >
+              <PlayerDeviceBadge v-if="isBuiltinPlayer(player)" />
+            </PlayerCardTitle>
+            <Badge
+              v-if="player.needs_setup"
+              variant="warning"
+              class="mt-0.5 gap-1 text-[10px]"
+            >
+              <TriangleAlert class="size-3" />
+              {{ setupReason ?? $t("settings.setup_required") }}
+            </Badge>
+            <p
+              v-if="player.type === PlayerType.SOURCE"
+              class="text-muted-foreground truncate text-xs"
+            >
+              {{ $t("player_type.source") }}
+            </p>
+            <p
+              v-if="memberSummary"
+              class="player-card-group-members text-muted-foreground truncate text-xs"
+            >
+              {{ memberSummary }}
+            </p>
+            <p
+              v-if="groupedWithLabel"
+              class="player-card-grouped-with text-muted-foreground truncate text-xs"
+            >
+              {{ groupedWithLabel }}
+            </p>
+            <div
+              v-if="mediaSummary || (stackMediaDetails && isPlaying)"
+              class="player-card-media-summary flex min-w-0 items-center gap-1.5 text-xs"
+              :class="mediaSummaryClass"
+            >
+              <div
+                v-if="isPlaying"
+                class="player-playing-indicator shrink-0 [&_.bar]:h-3 [&_.bar]:w-0.5 [&_.now-playing-icon]:m-0 [&_.now-playing-icon]:h-3 [&_.now-playing-icon]:gap-0.5"
+                role="img"
+                :aria-label="$t('state.playing')"
               >
-                <PlayerDeviceBadge v-if="isBuiltinPlayer(player)" />
-              </PlayerCardTitle>
-              <Badge
-                v-if="player.needs_setup"
-                variant="secondary"
-                class="mt-0.5 gap-1 text-[10px]"
-                :style="{ color: 'rgb(var(--v-theme-warning))' }"
-              >
-                <TriangleAlert class="size-3" />
-                {{ $t("settings.setup_required") }}
-              </Badge>
-              <p
-                v-if="player.powered !== false && player.current_media?.title"
-                class="truncate text-xs font-medium"
-              >
-                {{ player.current_media.title }}
-              </p>
-              <p
-                v-if="player.powered !== false && mediaByline"
-                class="text-muted-foreground truncate text-xs"
-              >
-                {{ mediaByline }}
-              </p>
-              <span
-                v-else-if="isQueueEnded(playerQueue)"
-                class="sr-only"
-                :aria-label="$t('queue_ended')"
-              ></span>
-              <span
-                v-else-if="playerQueue?.items === 0"
-                class="sr-only"
-                :aria-label="$t('queue_empty')"
-              ></span>
+                <NowPlayingBadge :show-badge="false" />
+              </div>
+              <span v-if="mediaSummary" class="truncate">
+                {{ mediaSummary }}
+              </span>
             </div>
+            <p
+              v-if="
+                !stackMediaDetails && player.powered !== false && mediaByline
+              "
+              class="text-muted-foreground truncate text-xs"
+            >
+              {{ mediaByline }}
+            </p>
           </div>
         </div>
-      </button>
+      </div>
 
-      <div
-        class="player-card-actions flex shrink-0 items-center"
-        :class="{ 'self-end mb-1.5': useStackedMediaLayout }"
-      >
+      <div class="player-card-actions flex shrink-0 items-center">
         <Button
           v-if="
             player.power_control !== PLAYER_CONTROL_NONE &&
@@ -130,30 +151,12 @@
           <Power class="size-5" />
         </Button>
 
+        <!-- a list may offer another action where play/pause sits -->
+        <slot name="play-action" />
         <Button
-          v-if="canEditGroupMembers"
+          v-if="canPlayPause && !$slots['play-action']"
           variant="ghost"
           size="icon-sm"
-          class="relative"
-          :disabled="!player.available"
-          :aria-label="`${$t('tooltip.group_members')}: ${groupMemberCount}`"
-          :aria-pressed="showMemberControls"
-          @click.stop="emit('toggle-member-controls', player)"
-        >
-          <Speaker class="size-5" />
-          <Badge
-            as="span"
-            class="absolute -top-1 -right-1 h-4 min-w-4 rounded-full px-1 text-[10px]"
-          >
-            {{ groupMemberCount }}
-          </Badge>
-        </Button>
-
-        <Button
-          v-if="canPlayPause"
-          variant="ghost"
-          size="icon-sm"
-          :class="{ 'ml-1': canEditGroupMembers }"
           :disabled="!player.available || playActionInProgress"
           :aria-label="
             player.playback_state === PlaybackState.PLAYING
@@ -171,11 +174,31 @@
         </Button>
 
         <Button
+          v-if="showGroupControl"
+          data-player-group-control
+          variant="ghost"
+          size="icon-sm"
+          :disabled="!player.available || !canEditGroupMembers"
+          :aria-label="`${$t('tooltip.group_members')}: ${groupMemberCount}`"
+          :aria-controls="groupControlsExpanded ? groupControlsId : undefined"
+          :aria-expanded="groupControlsExpanded"
+          @click.stop="toggleMemberControls"
+        >
+          <PlayerGroupIcon
+            :count="groupMemberCount"
+            outset-count
+            class="size-5"
+          />
+        </Button>
+
+        <Button
           v-if="showMenuButton"
           variant="ghost"
           size="icon-sm"
-          :class="{ '-ml-1': canPlayPause }"
-          :disabled="!player.available"
+          :class="{
+            '-ml-1': showGroupControl || canPlayPause || $slots['play-action'],
+          }"
+          :disabled="menuDisabled"
           :aria-label="$t('tooltip.more_options')"
           @click.stop="openPlayerMenu"
         >
@@ -185,11 +208,12 @@
     </div>
 
     <VolumeControl
-      v-if="showVolumeControl"
+      v-if="showVolumeControl || showMemberControls"
+      :id="showMemberControls ? groupControlsId : undefined"
       :player="player"
       :show-member-controls="player.available && showMemberControls"
       :show-child-volumes="player.available && showChildVolumes"
-      :show-volume-control="player.powered !== false"
+      :show-volume-control="showVolumeControl && player.powered !== false"
       :allow-wheel="false"
       @toggle-child-volumes="emit('toggle-child-volumes', player)"
     />
@@ -197,8 +221,10 @@
 </template>
 
 <script setup lang="ts">
+import NowPlayingBadge from "@/components/NowPlayingBadge.vue";
 import PlayerCardTitle from "@/components/PlayerCardTitle.vue";
 import PlayerDeviceBadge from "@/components/PlayerDeviceBadge.vue";
+import PlayerGroupIcon from "@/components/PlayerGroupIcon.vue";
 import PlayerIcon from "@/components/PlayerIcon.vue";
 import VolumeControl from "@/components/VolumeControl.vue";
 import { Badge } from "@/components/ui/badge";
@@ -211,18 +237,29 @@ import {
   useHoldToOpenMenu,
 } from "@/composables/useHoldToOpenMenu";
 import { getPlayerMenuItems } from "@/helpers/player_menu_items";
-import { isBuiltinPlayer } from "@/helpers/players";
+import { getSetupRequiredPlayerMenuItems } from "@/helpers/player_settings_actions";
+import {
+  canEditPlayerGroup,
+  getGroupedWithLabel,
+  getPlayerDisplayName,
+  getPlayerGroupMemberCount,
+  getPlayerSetupReason,
+  getSyncedPlayerCount,
+  isBuiltinPlayer,
+  isSpeakerPlayer,
+} from "@/helpers/players";
 import { isQueueEnded } from "@/helpers/queue_position";
-import { getMediaImageUrl, getPlayerName } from "@/helpers/utils";
+import { getMediaImageUrl } from "@/helpers/utils";
 import api from "@/plugins/api";
 import { resolvePlayerQueue } from "@/plugins/api/helpers";
 import {
   PlaybackState,
   type Player,
   PLAYER_CONTROL_NONE,
-  PlayerFeature,
   PlayerType,
+  Scope,
 } from "@/plugins/api/interfaces";
+import { authManager } from "@/plugins/auth";
 import { eventbus } from "@/plugins/eventbus";
 import { store } from "@/plugins/store";
 import {
@@ -230,7 +267,6 @@ import {
   Pause,
   Play,
   Power,
-  Speaker,
   TriangleAlert,
 } from "@lucide/vue";
 import { computed, ref, toRef, watch } from "vue";
@@ -245,22 +281,45 @@ export interface Props {
   showGroupMemberNames?: boolean;
   stackMediaDetails?: boolean;
   allowPowerControl?: boolean;
+  showDisabledGroupControl?: boolean;
+  groupControlExpanded?: boolean;
+  groupControlsId?: string;
+  showSelectedIndicator?: boolean;
 }
-
-const props = defineProps<Props>();
+const props = withDefaults(defineProps<Props>(), {
+  groupControlsId: undefined,
+});
 const emit = defineEmits<{
   (event: "click", player: Player): void;
   (event: "toggle-child-volumes", player: Player): void;
-  (event: "toggle-member-controls", player: Player): void;
+  (event: "toggle-member-controls", player: Player, trigger: HTMLElement): void;
 }>();
 
 const artworkFailed = ref(false);
-const { activeSource } = useActiveSource(toRef(props, "player"));
+const { activeSource, canRestartSource } = useActiveSource(
+  toRef(props, "player"),
+);
 
 const playerQueue = computed(() => resolvePlayerQueue(props.player));
 
+const setupReason = computed(() => getPlayerSetupReason(props.player));
+
+// a set-up audio input can't be selected for playback; its row only informs
+const isInformationalSource = computed(
+  () => props.player.type === PlayerType.SOURCE && !props.player.needs_setup,
+);
+
+// a player that still needs setup can't play yet, so its menu only sets it up
+// and manages it, which takes a role that may change player settings
+const menuDisabled = computed(() =>
+  props.player.needs_setup
+    ? !authManager.hasScope(Scope.CONFIG_PLAYERS_WRITE)
+    : !props.player.available,
+);
+
 const artworkUrl = computed(() => {
   if (
+    props.stackMediaDetails ||
     artworkFailed.value ||
     props.player.powered === false ||
     !props.player.current_media?.image_url ||
@@ -278,18 +337,34 @@ const mediaByline = computed(() =>
     .join(" • "),
 );
 
-const hasMediaDetails = computed(
+// panel cards show what is playing on one line under the player name,
+// other cards show the title here and the byline below it
+const mediaSummary = computed(() => {
+  if (props.player.powered === false) return "";
+  const title = props.player.current_media?.title;
+  if (!props.stackMediaDetails) return title ?? "";
+  return [title, mediaByline.value].filter(Boolean).join(" • ");
+});
+
+const isPlaying = computed(
   () =>
     props.player.powered !== false &&
-    Boolean(props.player.current_media?.title || mediaByline.value),
+    props.player.playback_state === PlaybackState.PLAYING,
 );
 
-const useStackedMediaLayout = computed(
-  () => props.stackMediaDetails === true && hasMediaDetails.value,
+const mediaSummaryClass = computed(() => {
+  if (!props.stackMediaDetails) return "font-medium";
+  return isPlaying.value ? "text-foreground" : "text-muted-foreground";
+});
+
+const isSelectedPlayer = computed(
+  () =>
+    props.showSelectedIndicator === true &&
+    props.player.player_id === store.activePlayerId,
 );
 
 const canPlayPause = computed(
-  () => activeSource.value?.can_play_pause === true,
+  () => activeSource.value?.can_play_pause === true || canRestartSource.value,
 );
 
 const playActionInProgress = computed(
@@ -299,30 +374,25 @@ const playActionInProgress = computed(
 );
 
 const canEditGroupMembers = computed(
+  () => props.showGroupControls && canEditPlayerGroup(props.player),
+);
+const showGroupControl = computed(
   () =>
     props.showGroupControls &&
-    props.player.supported_features.includes(PlayerFeature.SET_MEMBERS) &&
-    (props.player.can_group_with.length > 0 ||
-      props.player.group_members.some(
-        (playerId) =>
-          playerId !== props.player.player_id &&
-          !props.player.static_group_members.includes(playerId),
-      )),
+    (canEditGroupMembers.value || props.showDisabledGroupControl === true),
+);
+const groupControlsExpanded = computed(
+  () => props.groupControlExpanded ?? props.showMemberControls === true,
 );
 
-const groupMemberCount = computed(() => {
-  const childCount = new Set(
-    props.player.group_members.filter(
-      (playerId) => playerId !== props.player.player_id,
-    ),
-  ).size;
-  return props.player.type === PlayerType.GROUP ? childCount : childCount + 1;
-});
+const groupMemberCount = computed(() =>
+  getPlayerGroupMemberCount(props.player),
+);
 
 const groupMemberNames = computed(() => {
   if (!props.showGroupMemberNames) return [];
 
-  const childNames = [...new Set(props.player.group_members)]
+  return [...new Set(props.player.group_members)]
     .filter((playerId) => playerId !== props.player.player_id)
     .map((playerId) => api.players[playerId])
     .filter(
@@ -330,12 +400,35 @@ const groupMemberNames = computed(() => {
         Boolean(member) &&
         (props.player.type === PlayerType.GROUP || member.available),
     )
-    .map((member) => member.name);
+    .map(getPlayerDisplayName);
+});
 
-  if (childNames.length === 0 || props.player.type === PlayerType.GROUP) {
-    return childNames;
-  }
-  return [props.player.name, ...childNames];
+const memberSummary = computed(() => groupMemberNames.value.join(" • "));
+
+const groupedWithLabel = computed(() => getGroupedWithLabel(props.player));
+
+const cardSyncedCount = computed(() => {
+  const count = getSyncedPlayerCount(props.player);
+  return count ? `+${count}` : "";
+});
+
+const accessiblePlayerLabel = computed(() =>
+  [
+    getPlayerDisplayName(props.player),
+    groupedWithLabel.value,
+    ...groupMemberNames.value,
+    props.player.current_media?.title,
+    mediaByline.value,
+  ]
+    .filter(Boolean)
+    .join(". "),
+);
+
+const playerStatus = computed(() => {
+  if (mediaByline.value) return undefined;
+  if (isQueueEnded(playerQueue.value)) return "queue_ended";
+  if (playerQueue.value?.items === 0) return "queue_empty";
+  return undefined;
 });
 
 watch(
@@ -347,15 +440,24 @@ watch(
 
 function openPlayerMenu(event: Event) {
   event.stopPropagation();
-  if (!props.player.available) return;
+  if (menuDisabled.value) return;
   const position = getEventPosition(event);
   eventbus.emit("contextmenu", {
-    items: getPlayerMenuItems(props.player, playerQueue.value, {
-      context: "player",
-    }),
+    items: props.player.needs_setup
+      ? getSetupRequiredPlayerMenuItems(props.player)
+      : getPlayerMenuItems(props.player, playerQueue.value, {
+          context: "player",
+        }),
     posX: position.x,
     posY: position.y,
   });
+}
+
+function toggleMemberControls(event: MouseEvent) {
+  const trigger = event.currentTarget;
+  if (trigger instanceof HTMLElement) {
+    emit("toggle-member-controls", props.player, trigger);
+  }
 }
 
 const { onHold, onTouchStart, swallowClickAfterHold } =

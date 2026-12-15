@@ -1,5 +1,6 @@
 import type { MusicQuizPlaybackOptions } from "@/composables/music-quiz/useMusicQuiz";
 import {
+  orderMusicQuizVenuePlayers,
   reconcileMusicQuizPlaybackSelection,
   type MusicQuizPlaybackSelection,
 } from "@/helpers/music_quiz_playback";
@@ -33,14 +34,14 @@ describe("reconcileMusicQuizPlaybackSelection", () => {
     );
   });
 
-  it("retains an available venue speaker", () => {
+  it("retains an available venue player", () => {
     expect(reconcile({ mode: "venue", venuePlayerId: "kitchen" })).toEqual({
       mode: "venue",
       venuePlayerId: "kitchen",
     });
   });
 
-  it("falls back from a stale venue speaker while remote is selected", () => {
+  it("falls back from a stale venue player while remote is selected", () => {
     expect(reconcile({ mode: "remote", venuePlayerId: "bedroom" })).toEqual({
       mode: "remote",
       venuePlayerId: "living-room",
@@ -59,7 +60,7 @@ describe("reconcileMusicQuizPlaybackSelection", () => {
     });
   });
 
-  it("falls back from Venue when no speakers remain", () => {
+  it("falls back from Venue when no players remain", () => {
     expect(
       reconcile(
         { mode: "venue", venuePlayerId: "kitchen" },
@@ -83,6 +84,24 @@ describe("reconcileMusicQuizPlaybackSelection", () => {
     };
 
     expect(reconcile(selection)).toBe(selection);
+  });
+});
+
+describe("orderMusicQuizVenuePlayers", () => {
+  const players = PLAYBACK_OPTIONS.venue_players;
+
+  it("lists this device first and keeps the others in order", () => {
+    expect(
+      orderMusicQuizVenuePlayers(
+        [...players, { player_id: "laptop", name: "Laptop" }],
+        "laptop",
+      ).map((player) => player.player_id),
+    ).toEqual(["laptop", "living-room", "kitchen"]);
+  });
+
+  it("keeps the order when this device is not a venue player", () => {
+    expect(orderMusicQuizVenuePlayers(players, "laptop")).toBe(players);
+    expect(orderMusicQuizVenuePlayers(players, null)).toBe(players);
   });
 });
 

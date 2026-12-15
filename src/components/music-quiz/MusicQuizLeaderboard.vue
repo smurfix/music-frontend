@@ -10,9 +10,13 @@
     <CardHeader :class="compact ? 'px-3' : 'px-4'">
       <CardTitle :class="compact ? 'text-sm' : 'text-base'">
         {{ title ?? $t("providers.music_quiz.leaderboard") }}
+        <span class="text-muted-foreground font-normal">
+          ({{ rows.length }})
+        </span>
       </CardTitle>
     </CardHeader>
     <CardContent
+      v-if="rows.length"
       :class="[
         compact
           ? scrollable
@@ -41,6 +45,7 @@
           :aria-current="row.name === currentPlayerName ? 'true' : undefined"
         >
           <span
+            v-if="!hideScores"
             class="text-muted-foreground shrink-0 text-center font-bold tabular-nums"
             :class="compact ? 'w-5' : 'w-6'"
           >
@@ -59,15 +64,34 @@
             {{ row.name }}
           </span>
           <span
-            class="flex min-w-0 max-w-[45%] items-baseline gap-1 tabular-nums"
+            v-if="!hideScores"
+            class="flex shrink-0 items-center gap-1 tabular-nums"
           >
-            <strong class="min-w-0 flex-1 truncate">{{ row.score }}</strong>
+            <strong class="leading-none">{{ row.score }}</strong>
             <span
               v-if="row.roundScoreLabel"
-              class="text-primary quiz-score-pop min-w-0 flex-1 truncate text-xs font-semibold"
+              class="text-primary quiz-score-pop text-xs leading-none font-semibold"
             >
               {{ row.roundScoreLabel }}
             </span>
+          </span>
+          <span
+            v-if="readyPlayerNames.has(row.name)"
+            class="shrink-0"
+            :title="readyText(row.ready)"
+            data-testid="leaderboard-ready"
+          >
+            <CircleCheck
+              v-if="row.ready"
+              class="size-5 text-green-700 dark:text-green-400"
+              aria-hidden="true"
+            />
+            <Hourglass
+              v-else
+              class="text-muted-foreground size-5"
+              aria-hidden="true"
+            />
+            <span class="sr-only">{{ readyText(row.ready) }}</span>
           </span>
         </li>
       </TransitionGroup>
@@ -78,20 +102,50 @@
 <script setup lang="ts">
 import MusicQuizAvatar from "@/components/music-quiz/MusicQuizAvatar.vue";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import type { RankedMusicQuizPlayer } from "@/helpers/music_quiz";
+import {
+  getMusicQuizRoundPlayers,
+  type RankedMusicQuizPlayer,
+} from "@/helpers/music_quiz";
 import { $t } from "@/plugins/i18n";
+import { CircleCheck, Hourglass } from "@lucide/vue";
+import { computed } from "vue";
 
 export type MusicQuizLeaderboardRow = RankedMusicQuizPlayer & {
   roundScoreLabel: string;
 };
 
-defineProps<{
+const props = defineProps<{
   rows: MusicQuizLeaderboardRow[];
   currentPlayerName?: string;
   title?: string;
   compact?: boolean;
   scrollable?: boolean;
+  /** Mark who has pressed Ready for the next round. */
+  showReady?: boolean;
+  /** Round whose players get a ready mark; late joiners are left out. */
+  roundIndex?: number;
+  /** Leave out ranks and scores, e.g. in the lobby where they're all 0. */
+  hideScores?: boolean;
 }>();
+
+const readyPlayerNames = computed(
+  () =>
+    new Set(
+      props.showReady && props.roundIndex !== undefined
+        ? getMusicQuizRoundPlayers(props.rows, props.roundIndex).map(
+            (row) => row.name,
+          )
+        : [],
+    ),
+);
+
+function readyText(ready: boolean): string {
+  return $t(
+    ready
+      ? "providers.music_quiz.player_ready"
+      : "providers.music_quiz.player_not_ready",
+  );
+}
 </script>
 
 <style scoped>
