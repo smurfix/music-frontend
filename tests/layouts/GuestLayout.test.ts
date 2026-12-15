@@ -1,4 +1,5 @@
 import GuestLayout from "@/layouts/GuestLayout.vue";
+import ReloadPrompt from "@/layouts/default/ReloadPrompt.vue";
 import { mount } from "@vue/test-utils";
 import { ref } from "vue";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,6 +24,7 @@ vi.mock("@/composables/guest/useGuestEntryResolver", () => ({
 }));
 
 vi.mock("@/composables/useThemePreference", () => ({
+  isDark: { value: false },
   isThemePreference: (value: unknown) =>
     ["auto", "light", "dark"].includes(String(value)),
   THEME_PREFERENCES: ["auto", "light", "dark"],
@@ -50,12 +52,6 @@ vi.mock("vue-router", () => ({
     },
   }),
   useRouter: () => ({ push: mocks.routerPush }),
-}));
-
-vi.mock("vuetify", () => ({
-  useTheme: () => ({
-    current: ref({ dark: false }),
-  }),
 }));
 
 const passthroughStub = { template: "<div><slot /></div>" };
@@ -149,5 +145,11 @@ describe("GuestLayout", () => {
     await wrapper.get('[data-testid="guest-host-controls"]').trigger("click");
 
     expect(mocks.routerPush).toHaveBeenCalledWith({ name: "music-quiz" });
+  });
+
+  // accepting the prompt is what hands a tab over to a new service worker, so
+  // without it a guest session is stuck on the build it loaded with
+  it("offers the update prompt", () => {
+    expect(mountLayout().findComponent(ReloadPrompt).exists()).toBe(true);
   });
 });

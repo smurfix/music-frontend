@@ -1,38 +1,104 @@
 <template>
   <div class="media-search">
-    <SearchInput
-      :id="inputId"
-      v-model="query"
-      clearable
-      :placeholder="placeholder || $t('type_to_search')"
-      :aria-label="$t('search')"
-    >
-      <!-- media type filter inlined in the search box -->
-      <template v-if="showMediaTypeFilter" #append>
-        <FacetedFilter
-          v-model="selectedMediaTypes"
-          :title="$t('media_type')"
-          :options="mediaTypeOptions"
+    <Popover :open="panelOpen">
+      <PopoverAnchor ref="anchorRef">
+        <SearchInput
+          :id="inputId"
+          v-model="query"
+          clearable
+          :placeholder="placeholder || $t('type_to_search')"
+          :aria-label="$t('search')"
+          enterkeyhint="search"
+          @focus="dismissed = false"
+          @pointerdown="dismissed = false"
+          @keydown.enter="onEnterKey"
+          @keydown.down="focusFirstResult"
         >
-          <template #trigger>
+          <template #append>
+            <FacetedFilter
+              v-if="showMediaTypeFilter"
+              v-model="selectedMediaTypes"
+              :title="$t('media_type')"
+              :options="mediaTypeOptions"
+              align="end"
+              @update:open="onMediaTypeFilterOpenChange"
+            >
+              <template #trigger>
+                <InputGroupButton
+                  type="button"
+                  class="media-search-type-trigger"
+                  :title="$t('media_type')"
+                  :aria-label="$t('media_type')"
+                >
+                  <ListFilter class="size-4" />
+                  <span
+                    v-if="selectedMediaTypes.length"
+                    class="media-search-type-count"
+                  >
+                    {{ selectedMediaTypes.length }}
+                  </span>
+                </InputGroupButton>
+              </template>
+            </FacetedFilter>
             <InputGroupButton
               type="button"
-              class="media-search-type-trigger"
-              :title="$t('media_type')"
-              :aria-label="$t('media_type')"
+              variant="default"
+              class="mr-1"
+              :disabled="!queryActive"
+              @mousedown.prevent
+              @click="submit"
             >
-              <ListFilter class="size-4" />
-              <span
-                v-if="selectedMediaTypes.length"
-                class="media-search-type-count"
-              >
-                {{ selectedMediaTypes.length }}
-              </span>
+              {{ $t("search") }}
             </InputGroupButton>
           </template>
-        </FacetedFilter>
-      </template>
-    </SearchInput>
+        </SearchInput>
+      </PopoverAnchor>
+
+      <PopoverContent
+        class="media-search-results max-h-[min(18rem,var(--reka-popover-content-available-height))] w-(--reka-popover-trigger-width) overflow-y-auto p-1"
+        align="start"
+        :side="panelSide"
+        :side-offset="PANEL_OFFSET"
+        :avoid-collisions="false"
+        @open-auto-focus.prevent
+        @close-auto-focus.prevent
+        @escape-key-down="dismissed = true"
+        @focus-outside="onInteractOutside"
+        @pointer-down-outside="onInteractOutside"
+      >
+        <button
+          v-for="item in flatResults"
+          :key="item.uri"
+          ref="resultButtons"
+          type="button"
+          class="media-search-result"
+          @click="onResultClick(item)"
+          @keydown.down.prevent="focusNeighbourResult($event, 1)"
+          @keydown.up.prevent="focusNeighbourResult($event, -1)"
+        >
+          <MediaItemThumb :item="item" :size="44" />
+          <span class="media-search-result-text">
+            <strong class="truncate">{{ item.name }}</strong>
+            <small class="truncate">{{ itemSubtitle(item) }}</small>
+          </span>
+          <span class="flex shrink-0 items-center justify-center">
+            <ProviderIcon
+              :domain="getListItemProviderIconDomain(item)"
+              :size="18"
+            />
+          </span>
+        </button>
+        <p v-if="!activeSearchTerm" class="media-search-note">
+          {{ $t("command_center_press_enter") }}
+        </p>
+        <p v-else-if="loading" class="media-search-note">
+          {{ $t("searching") }}
+        </p>
+        <p v-else-if="flatResults.length === 0" class="media-search-note">
+          {{ $t("no_content") }}
+        </p>
+      </PopoverContent>
+    </Popover>
 
     <div
       v-if="showProviderFilter && providerTargets.length"
@@ -40,32 +106,9 @@
     >
       <FacetedFilter
         v-model="selectedProviders"
-        :title="$t('settings.providers')"
+        :title="$t('search_sources')"
         :options="providerOptions"
       />
-    </div>
-
-    <!-- results panel: filled progressively while targets respond -->
-    <div v-if="panelVisible" class="media-search-results">
-      <button
-        v-for="item in flatResults"
-        :key="item.uri"
-        type="button"
-        class="media-search-result"
-        @click="onResultClick(item)"
-      >
-        <MediaItemThumb :item="item" :size="44" />
-        <span class="media-search-result-text">
-          <strong class="truncate">{{ item.name }}</strong>
-          <small class="truncate">{{ itemSubtitle(item) }}</small>
-        </span>
-      </button>
-      <p v-if="loading" class="media-search-note">
-        {{ $t("searching") }}
-      </p>
-      <p v-else-if="flatResults.length === 0" class="media-search-note">
-        {{ $t("no_content") }}
-      </p>
     </div>
   </div>
 </template>
@@ -73,21 +116,40 @@
 <script setup lang="ts">
 import FacetedFilter from "@/components/FacetedFilter.vue";
 import MediaItemThumb from "@/components/MediaItemThumb.vue";
+import ProviderIcon from "@/components/ProviderIcon.vue";
 import { InputGroupButton } from "@/components/ui/input-group";
+import {
+  Popover,
+  PopoverAnchor,
+  PopoverContent,
+} from "@/components/ui/popover";
 import { SearchInput } from "@/components/ui/search-input";
 import {
   LIBRARY_SEARCH_TARGET,
   SEARCHABLE_MEDIA_TYPES,
   useProgressiveSearch,
 } from "@/composables/useProgressiveSearch";
+import { isImeComposition } from "@/helpers/keyboard";
 import { getArtistsString } from "@/helpers/utils";
+import { getListItemProviderIconDomain } from "@/plugins/api/helpers";
 import {
   MediaType,
   type MediaItemTypeOrItemMapping,
 } from "@/plugins/api/interfaces";
 import { $t } from "@/plugins/i18n";
+import { store } from "@/plugins/store";
 import { ListFilter } from "@lucide/vue";
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { unrefElement, useElementBounding, useWindowSize } from "@vueuse/core";
+import {
+  computed,
+  ref,
+  useTemplateRef,
+  watch,
+  type ComponentPublicInstance,
+} from "vue";
+
+const PANEL_OFFSET = 4;
+const PANEL_MAX_HEIGHT = 288;
 
 export interface Props {
   // media types this search can return (also the media type filter options)
@@ -104,7 +166,6 @@ export interface Props {
   excludeUris?: string[];
   placeholder?: string;
   minLength?: number;
-  debounceMs?: number;
   inputId?: string;
 }
 
@@ -117,7 +178,6 @@ const props = withDefaults(defineProps<Props>(), {
   excludeUris: () => [],
   placeholder: undefined,
   minLength: 2,
-  debounceMs: 300,
   inputId: undefined,
 });
 
@@ -132,9 +192,14 @@ const selectedMediaTypes = ref<MediaType[]>(
   ),
 );
 const selectedProviders = ref<string[]>([]);
-let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+const anchorRef = ref<ComponentPublicInstance | null>(null);
+const resultButtons = useTemplateRef<HTMLButtonElement[]>("resultButtons");
+// Escape / an outside click hides the panel without clearing the query, so the
+// query alone cannot decide whether it is open. Refocusing or clicking the field
+// brings it back, as does editing the query (see the watcher below).
+const dismissed = ref(false);
 
-const { loading, providerTargets, search, filteredItems } =
+const { activeSearchTerm, loading, providerTargets, search, filteredItems } =
   useProgressiveSearch({
     mediaTypes: selectedMediaTypes,
     providers: selectedProviders,
@@ -161,17 +226,61 @@ const providerOptions = computed(() => [
   })),
 ]);
 
-const panelVisible = computed(
+const queryActive = computed(
   () => query.value.trim().length >= props.minLength,
 );
+const panelOpen = computed(() => queryActive.value && !dismissed.value);
+
+const { top: anchorTop, bottom: anchorBottom } = useElementBounding(anchorRef);
+const { height: viewportHeight } = useWindowSize();
+const panelSide = computed<"top" | "bottom">(() => {
+  const below = viewportHeight.value - anchorBottom.value - PANEL_OFFSET;
+  const above = anchorTop.value - PANEL_OFFSET;
+  return below < PANEL_MAX_HEIGHT && above > below ? "top" : "bottom";
+});
+
+// Focus or a click elsewhere hides the panel, but not one on the search field.
+function onInteractOutside(event: CustomEvent<{ originalEvent: Event }>) {
+  const target = event.detail.originalEvent.target;
+  const anchor = unrefElement(anchorRef);
+  if (target instanceof Node && anchor?.contains(target)) {
+    event.preventDefault();
+    return;
+  }
+  dismissed.value = true;
+}
+
+// Tab can't reach the portalled results, so the arrow keys move into them.
+function focusFirstResult(event: KeyboardEvent) {
+  const first =
+    resultButtons.value?.[0]?.parentElement?.querySelector("button");
+  if (!first || isImeComposition(event)) return;
+  event.preventDefault();
+  first.focus();
+}
+
+function focusNeighbourResult(event: KeyboardEvent, step: 1 | -1) {
+  const current = event.currentTarget as HTMLElement;
+  const neighbour =
+    step === 1 ? current.nextElementSibling : current.previousElementSibling;
+  if (neighbour instanceof HTMLButtonElement) neighbour.focus();
+  else if (step === -1)
+    unrefElement(anchorRef)?.querySelector("input")?.focus();
+}
 
 // The results show no provider information, so the same item returned by
 // multiple providers reads as a plain duplicate: collapse by name (and
 // artist), keeping the first occurrence - the library one, as the engine
 // merges library results first. Same-named playlists are genuinely
-// different lists and are never collapsed.
+// different lists and same-named artists are different people, so neither
+// is ever collapsed.
+const NAME_DEDUPE_EXEMPT_TYPES = new Set<MediaType>([
+  MediaType.PLAYLIST,
+  MediaType.ARTIST,
+]);
+
 const dedupeKey = (item: MediaItemTypeOrItemMapping): string | null => {
-  if (!item.name || item.media_type === MediaType.PLAYLIST) return null;
+  if (!item.name || NAME_DEDUPE_EXEMPT_TYPES.has(item.media_type)) return null;
   const artist =
     "artists" in item ? item.artists[0]?.name.toLowerCase() || "" : "";
   return `${item.media_type}:${item.name.toLowerCase()}:${artist}`;
@@ -216,18 +325,34 @@ const onResultClick = function (item: MediaItemTypeOrItemMapping) {
   query.value = "";
 };
 
-watch(query, () => {
-  clearTimeout(debounceTimer);
-  const trimmed = query.value.trim();
-  if (trimmed.length < props.minLength) {
-    search("");
-    return;
-  }
-  debounceTimer = setTimeout(() => search(trimmed), props.debounceMs);
-});
+const submit = function () {
+  if (!queryActive.value) return;
+  dismissed.value = false;
+  // put the on-screen keyboard away so it does not cover the results
+  if (store.isTouchscreen)
+    unrefElement(anchorRef)?.querySelector("input")?.blur();
+  search(query.value.trim());
+};
 
-onBeforeUnmount(() => {
-  clearTimeout(debounceTimer);
+// the results panel would cover the filter's options, so it steps aside while
+// the filter is open and comes back, filtered, when it closes
+const onMediaTypeFilterOpenChange = function (open: boolean) {
+  dismissed.value = open;
+};
+
+const onEnterKey = function (event: KeyboardEvent) {
+  if (isImeComposition(event)) return;
+  // keep an enclosing form from submitting
+  event.preventDefault();
+  submit();
+};
+
+watch(query, () => {
+  dismissed.value = false;
+  // results belong to the submitted term: drop them (and any late responses)
+  // as soon as the query no longer matches it
+  if (activeSearchTerm.value && query.value.trim() !== activeSearchTerm.value)
+    search("");
 });
 </script>
 
@@ -261,18 +386,12 @@ onBeforeUnmount(() => {
 }
 
 .media-search-results {
-  max-height: 288px;
-  overflow-y: auto;
   overscroll-behavior: contain;
-  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
-  border-radius: 8px;
-  padding: 4px;
-  background: rgb(var(--v-theme-background));
 }
 
 .media-search-result {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-columns: 44px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   width: 100%;
@@ -282,7 +401,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.media-search-result:hover {
+.media-search-result:hover,
+.media-search-result:focus-visible {
   background-color: rgba(var(--v-theme-on-surface), 0.06);
 }
 

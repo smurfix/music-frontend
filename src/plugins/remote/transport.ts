@@ -5,6 +5,14 @@
  * This allows the MusicAssistantApi to work with either transport seamlessly.
  */
 
+/** A message the transport refuses to send because it is too large, on a healthy connection. */
+export class MessageTooLargeError extends Error {
+  constructor() {
+    super("This is too large to send over remote access.");
+    this.name = "MessageTooLargeError";
+  }
+}
+
 export enum TransportState {
   DISCONNECTED = "disconnected",
   CONNECTING = "connecting",
@@ -45,10 +53,12 @@ export interface ITransport {
   ): void;
 
   /**
-   * Create a new DataChannel for sendspin (WebRTC transports only).
+   * Open an additional DataChannel alongside the API one (WebRTC transports only).
    * Returns null for non-WebRTC transports.
+   *
+   * @param label - Channel label the server routes on, e.g. "sendspin".
    */
-  createSendspinDataChannel?(): Promise<RTCDataChannel | null>;
+  openDataChannel?(label: string): Promise<RTCDataChannel | null>;
 }
 
 /**

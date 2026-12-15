@@ -22,8 +22,8 @@ vi.mock("@/plugins/api", async () => {
   return { api, default: api };
 });
 
-vi.mock("@/helpers/players", () => ({
-  groupMemberPickerVisible: () => true,
+vi.mock("@/helpers/player_group_playback", () => ({
+  requestGroupPlaybackConfirmation: () => false,
 }));
 
 vi.mock("@/layouts/default/PlayerOSD/PlayerVolume.vue", () => ({
@@ -61,6 +61,9 @@ function createPlayer(overrides: Partial<Player> = {}): Player {
     device_info: {
       model: "Test",
       manufacturer: "Test",
+      software_version: null,
+      model_id: null,
+      manufacturer_id: null,
       identifiers: {
         [IdentifierType.MAC_ADDRESS]: "",
         [IdentifierType.SERIAL_NUMBER]: "",
@@ -84,13 +87,28 @@ function createPlayer(overrides: Partial<Player> = {}): Player {
     group_volume: 25,
     group_volume_muted: false,
     hide_in_ui: false,
+    private: false,
     icon: "speaker",
     power_control: "power",
     volume_control: "volume",
     mute_control: "mute",
     needs_setup: false,
+    has_setup_flow: false,
+    setup_reason: null,
+    legacy_ids: [],
+    protocols: [],
     output_protocols: [],
     active_output_protocol: null,
+    elapsed_time: null,
+    elapsed_time_last_updated: null,
+    current_media: null,
+    active_source: null,
+    active_sound_mode: null,
+    active_group: null,
+    synced_to: null,
+    sleep_timer_expires_at: null,
+    sleep_timer_mode: null,
+    active_source_audio: null,
     ...overrides,
   };
 }
@@ -234,6 +252,61 @@ describe("VolumeControl", () => {
       parent.player_id,
       undefined,
       [parent.player_id],
+    );
+  });
+
+  it("lists an offline member for removal, without a volume of its own", async () => {
+    vi.useFakeTimers();
+    const offlineMember = createPlayer({
+      player_id: "office",
+      name: "Office",
+      available: false,
+    });
+    const offlinePlayer = createPlayer({
+      player_id: "bedroom",
+      name: "Bedroom",
+      available: false,
+    });
+    const parent = createPlayer({
+      can_group_with: [offlineMember.player_id, offlinePlayer.player_id],
+      group_members: ["parent", offlineMember.player_id],
+    });
+    api.players = {
+      [parent.player_id]: parent,
+      [offlineMember.player_id]: offlineMember,
+      [offlinePlayer.player_id]: offlinePlayer,
+    };
+
+    const wrapper = mountVolumeControl(parent, {
+      showChildVolumes: true,
+      showMemberControls: true,
+    });
+
+    // the offline player that is not a member is not offered to add
+    expect(
+      wrapper
+        .findAll(".member-checkbox")
+        .map((checkbox) => checkbox.attributes("aria-label")),
+    ).toEqual(["Kitchen", "Office"]);
+    expect(
+      wrapper
+        .findAll(".player-group-member")[1]
+        .get("[title]")
+        .attributes("title"),
+    ).toBe("This player is not (yet) available");
+    expect(
+      wrapper
+        .findAll(".player-volume")
+        .map((volume) => volume.attributes("data-player-id")),
+    ).toEqual(["parent", "parent"]);
+
+    await wrapper.get('[aria-label="Office"]').trigger("click");
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(api.playerCommandSetMembers).toHaveBeenCalledWith(
+      parent.player_id,
+      undefined,
+      [offlineMember.player_id],
     );
   });
 

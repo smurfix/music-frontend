@@ -16,6 +16,7 @@ export type RuleField =
   | "genre"
   | "artist"
   | "album"
+  | "folder"
   | "album_type"
   | "favorite"
   | "explicit"
@@ -38,16 +39,33 @@ const ALBUM_TYPE_VALUE_TO_ID: Record<string, number> = Object.fromEntries(
 );
 
 export type RuleOperator =
-  | "is"
-  | "is_not"
-  | "allowed"
-  | "greater_than"
-  | "less_than"
-  | "between";
+  "is" | "is_not" | "allowed" | "greater_than" | "less_than" | "between";
 
 export interface RuleValue {
   id: number;
   name: string;
+}
+
+// Like album types, folder values carry a UI-only id that is never persisted: the
+// browse path (`<provider_instance>://<path>`) at that index, so no two folders share one.
+const folderPaths: string[] = [];
+
+export function folderValue(path: string): RuleValue {
+  let id = folderPaths.indexOf(path);
+  if (id === -1) id = folderPaths.push(path) - 1;
+  return { id, name: folderName(path) };
+}
+
+export function folderPath(id: number): string {
+  return folderPaths[id];
+}
+
+// prefixed with the music source, so equally named folders stay apart
+export function folderName(path: string): string {
+  const [provider, relPath] = path.split("://", 2);
+  const sourceName = api.providers[provider]?.name || provider;
+  const folder = relPath?.replace(/\/+$/, "");
+  return folder ? `${sourceName}/${folder}` : sourceName;
 }
 
 export interface RuleRow {
@@ -133,10 +151,10 @@ export function useSmartPlaylistRulesForm(
     } else if (field === "last_played") {
       const row = newRule("last_played", "is");
       row.lastPlayedBeforeValue = undefined;
-      row.lastPlayedBeforeUnit = "days";
+      row.lastPlayedBeforeUnit = undefined;
       list.push(row);
     } else if (field === "favorite") {
-      list.push(newRule("favorite", "is"));
+      list.push(newRule("favorite", mode.value === "seed" ? "is_not" : "is"));
     } else if (field === "explicit") {
       list.push(newRule("explicit", "is_not"));
     } else {
@@ -209,6 +227,189 @@ export function useSmartPlaylistRulesForm(
 
   _updateTrackCount();
 
+  function buildRulesFromInitial(
+    initial: SmartPlaylistRules,
+    isSeed: boolean,
+  ): RuleRow[] {
+    const fresh: RuleRow[] = [];
+
+    if (initial.genre_ids?.length) {
+      const row = newRule("genre", "is");
+      row.values = initial.genre_ids.map((id) => ({
+        id,
+        name: initial.genre_names?.[id] ?? String(id),
+      }));
+      fresh.push(row);
+    }
+    if (initial.excluded_genre_ids?.length) {
+      const row = newRule("genre", "is_not");
+      row.values = initial.excluded_genre_ids.map((id) => ({
+        id,
+        name: initial.excluded_genre_names?.[id] ?? String(id),
+      }));
+      fresh.push(row);
+    }
+
+    if (!isSeed) {
+      if (initial.artist_ids?.length) {
+        const row = newRule("artist", "is");
+        row.values = (props.initialArtistItems ?? []).slice();
+        if (!row.values.length) {
+          row.values = initial.artist_ids.map((id) => ({
+            id,
+            name: initial.artist_names?.[id] ?? String(id),
+          }));
+        }
+        fresh.push(row);
+      }
+      if (initial.excluded_artist_ids?.length) {
+        const row = newRule("artist", "is_not");
+        row.values = (props.initialExcludedArtistItems ?? []).slice();
+        if (!row.values.length) {
+          row.values = initial.excluded_artist_ids.map((id) => ({
+            id,
+            name: initial.excluded_artist_names?.[id] ?? String(id),
+          }));
+        }
+        fresh.push(row);
+      }
+      if (initial.album_ids?.length) {
+        const row = newRule("album", "is");
+        row.values = (props.initialAlbumItems ?? []).slice();
+        if (!row.values.length) {
+          row.values = initial.album_ids.map((id) => ({
+            id,
+            name: initial.album_names?.[id] ?? String(id),
+          }));
+        }
+        fresh.push(row);
+      }
+      if (initial.excluded_album_ids?.length) {
+        const row = newRule("album", "is_not");
+        row.values = (props.initialExcludedAlbumItems ?? []).slice();
+        if (!row.values.length) {
+          row.values = initial.excluded_album_ids.map((id) => ({
+            id,
+            name: initial.excluded_album_names?.[id] ?? String(id),
+          }));
+        }
+        fresh.push(row);
+      }
+      if (initial.folder_paths?.length) {
+        const row = newRule("folder", "is");
+        row.values = initial.folder_paths.map(folderValue);
+        fresh.push(row);
+      }
+      if (initial.favorites_only) {
+        fresh.push(newRule("favorite", "is"));
+      }
+    }
+    if (initial.exclude_favorites) {
+      fresh.push(newRule("favorite", "is_not"));
+    }
+
+    if (initial.explicit === true) {
+      fresh.push(newRule("explicit", "is"));
+    } else if (initial.explicit === false) {
+      fresh.push(newRule("explicit", "is_not"));
+    } else if (initial.explicit === null) {
+      fresh.push(newRule("explicit", "allowed"));
+    }
+
+    const yearFrom =
+      typeof initial.year_from === "number" && initial.year_from > 0
+        ? initial.year_from
+        : undefined;
+    const yearTo =
+      typeof initial.year_to === "number" && initial.year_to > 0
+        ? initial.year_to
+        : undefined;
+    if (yearFrom !== undefined || yearTo !== undefined) {
+      const row = newRule("year", "is");
+      row.yearFrom = yearFrom;
+      row.yearTo = yearTo;
+      fresh.push(row);
+    }
+
+    if (initial.album_types?.length) {
+      const row = newRule("album_type", "is");
+      row.values = initial.album_types
+        .filter((at) => ALBUM_TYPE_VALUE_TO_ID[at] !== undefined)
+        .map((at) => ({
+          id: ALBUM_TYPE_VALUE_TO_ID[at],
+          name: $t(`album_type.${at}`),
+        }));
+      if (row.values.length) fresh.push(row);
+    }
+    if (initial.excluded_album_types?.length) {
+      const row = newRule("album_type", "is_not");
+      row.values = initial.excluded_album_types
+        .filter((at) => ALBUM_TYPE_VALUE_TO_ID[at] !== undefined)
+        .map((at) => ({
+          id: ALBUM_TYPE_VALUE_TO_ID[at],
+          name: $t(`album_type.${at}`),
+        }));
+      if (row.values.length) fresh.push(row);
+    }
+
+    if (initial.min_duration != null || initial.max_duration != null) {
+      const row = newRule("duration", "is");
+      row.minDuration = initial.min_duration ?? undefined;
+      row.maxDuration = initial.max_duration ?? undefined;
+      fresh.push(row);
+    }
+
+    if (
+      initial.last_played_before_value != null &&
+      initial.last_played_before_unit != null
+    ) {
+      const row = newRule("last_played", "is");
+      row.lastPlayedBeforeValue = initial.last_played_before_value;
+      const unit = initial.last_played_before_unit;
+      row.lastPlayedBeforeUnit =
+        unit === "hours" ||
+        unit === "days" ||
+        unit === "weeks" ||
+        unit === "months"
+          ? (unit as "hours" | "days" | "weeks" | "months")
+          : "days";
+      fresh.push(row);
+    }
+
+    return fresh;
+  }
+
+  async function hydrateSeedItems(
+    seedEntries: { uri: string; kind: SeedKind }[],
+    seedNames?: Record<string, string>,
+  ) {
+    seedItems.loadSeedsFromUris(seedEntries, seedNames);
+    await Promise.all(
+      seedEntries.map(async ({ uri }, idx) => {
+        try {
+          const item = await api.getItemByUri(uri);
+          const current = seedItems.seeds.value[idx];
+          if (!current || current.uri !== uri) return;
+          const next = { ...current, name: item.name };
+          if (item.media_type === MediaType.TRACK) {
+            const firstArtist = (item as { artists?: { name: string }[] })
+              .artists?.[0]?.name;
+            if (firstArtist) next.subtitle = firstArtist;
+          } else if (item.media_type === MediaType.ALBUM) {
+            const firstArtist = (item as { artists?: { name: string }[] })
+              .artists?.[0]?.name;
+            if (firstArtist) next.subtitle = firstArtist;
+          }
+          const list = seedItems.seeds.value.slice();
+          list[idx] = next;
+          seedItems.seeds.value = list;
+        } catch {
+          // unresolved seed — keep the URI as a placeholder name
+        }
+      }),
+    );
+  }
+
   watch(
     () => props.initialRules,
     async (initial) => {
@@ -236,150 +437,11 @@ export function useSmartPlaylistRulesForm(
       mode.value = isSeed ? "seed" : "library";
       logic.value = initial.logic ?? "AND";
 
-      const fresh: RuleRow[] = [];
-
-      if (initial.genre_ids?.length) {
-        const row = newRule("genre", "is");
-        row.values = initial.genre_ids.map((id) => ({
-          id,
-          name: initial.genre_names?.[id] ?? String(id),
-        }));
-        fresh.push(row);
-      }
-      if (initial.excluded_genre_ids?.length) {
-        const row = newRule("genre", "is_not");
-        row.values = initial.excluded_genre_ids.map((id) => ({
-          id,
-          name: initial.excluded_genre_names?.[id] ?? String(id),
-        }));
-        fresh.push(row);
-      }
-
-      if (!isSeed) {
-        if (initial.artist_ids?.length) {
-          const row = newRule("artist", "is");
-          row.values = (props.initialArtistItems ?? []).slice();
-          if (!row.values.length) {
-            row.values = initial.artist_ids.map((id) => ({
-              id,
-              name: initial.artist_names?.[id] ?? String(id),
-            }));
-          }
-          fresh.push(row);
-        }
-        if (initial.excluded_artist_ids?.length) {
-          const row = newRule("artist", "is_not");
-          row.values = (props.initialExcludedArtistItems ?? []).slice();
-          if (!row.values.length) {
-            row.values = initial.excluded_artist_ids.map((id) => ({
-              id,
-              name: initial.excluded_artist_names?.[id] ?? String(id),
-            }));
-          }
-          fresh.push(row);
-        }
-        if (initial.album_ids?.length) {
-          const row = newRule("album", "is");
-          row.values = (props.initialAlbumItems ?? []).slice();
-          if (!row.values.length) {
-            row.values = initial.album_ids.map((id) => ({
-              id,
-              name: initial.album_names?.[id] ?? String(id),
-            }));
-          }
-          fresh.push(row);
-        }
-        if (initial.excluded_album_ids?.length) {
-          const row = newRule("album", "is_not");
-          row.values = (props.initialExcludedAlbumItems ?? []).slice();
-          if (!row.values.length) {
-            row.values = initial.excluded_album_ids.map((id) => ({
-              id,
-              name: initial.excluded_album_names?.[id] ?? String(id),
-            }));
-          }
-          fresh.push(row);
-        }
-        if (initial.favorites_only) {
-          fresh.push(newRule("favorite", "is"));
-        }
-      }
-
-      if (initial.explicit === true) {
-        fresh.push(newRule("explicit", "is"));
-      } else if (initial.explicit === false) {
-        fresh.push(newRule("explicit", "is_not"));
-      } else if (initial.explicit === null) {
-        fresh.push(newRule("explicit", "allowed"));
-      }
-
-      const yearFrom =
-        typeof initial.year_from === "number" && initial.year_from > 0
-          ? initial.year_from
-          : undefined;
-      const yearTo =
-        typeof initial.year_to === "number" && initial.year_to > 0
-          ? initial.year_to
-          : undefined;
-      if (yearFrom !== undefined || yearTo !== undefined) {
-        const row = newRule("year", "is");
-        row.yearFrom = yearFrom;
-        row.yearTo = yearTo;
-        fresh.push(row);
-      }
-
-      if (initial.album_types?.length) {
-        const row = newRule("album_type", "is");
-        row.values = initial.album_types
-          .filter((at) => ALBUM_TYPE_VALUE_TO_ID[at] !== undefined)
-          .map((at) => ({
-            id: ALBUM_TYPE_VALUE_TO_ID[at],
-            name: $t(`album_type.${at}`),
-          }));
-        if (row.values.length) fresh.push(row);
-      }
-      if (initial.excluded_album_types?.length) {
-        const row = newRule("album_type", "is_not");
-        row.values = initial.excluded_album_types
-          .filter((at) => ALBUM_TYPE_VALUE_TO_ID[at] !== undefined)
-          .map((at) => ({
-            id: ALBUM_TYPE_VALUE_TO_ID[at],
-            name: $t(`album_type.${at}`),
-          }));
-        if (row.values.length) fresh.push(row);
-      }
-
-      rules.value = fresh;
+      rules.value = buildRulesFromInitial(initial, isSeed);
 
       seedItems.clearSeeds();
       if (isSeed) {
-        seedItems.loadSeedsFromUris(seedEntries, initial.seed_names);
-        // Hydrate display info (subtitles) where possible from the live items.
-        // The cap is 10 seeds so this is bounded.
-        await Promise.all(
-          seedEntries.map(async ({ uri }, idx) => {
-            try {
-              const item = await api.getItemByUri(uri);
-              const current = seedItems.seeds.value[idx];
-              if (!current || current.uri !== uri) return;
-              const next = { ...current, name: item.name };
-              if (item.media_type === MediaType.TRACK) {
-                const firstArtist = (item as { artists?: { name: string }[] })
-                  .artists?.[0]?.name;
-                if (firstArtist) next.subtitle = firstArtist;
-              } else if (item.media_type === MediaType.ALBUM) {
-                const firstArtist = (item as { artists?: { name: string }[] })
-                  .artists?.[0]?.name;
-                if (firstArtist) next.subtitle = firstArtist;
-              }
-              const list = seedItems.seeds.value.slice();
-              list[idx] = next;
-              seedItems.seeds.value = list;
-            } catch {
-              // unresolved seed — keep the URI as a placeholder name
-            }
-          }),
-        );
+        await hydrateSeedItems(seedEntries, initial.seed_names);
       }
 
       await nextTick();
@@ -429,10 +491,11 @@ export function useSmartPlaylistRulesForm(
     const artistExclude = isSeed ? [] : pickRuleValues("artist", "is_not");
     const albumInclude = isSeed ? [] : pickRuleValues("album", "is");
     const albumExclude = isSeed ? [] : pickRuleValues("album", "is_not");
+    const folderInclude = isSeed ? [] : pickRuleValues("folder", "is");
     const albumTypeInclude = pickRuleValues("album_type", "is");
     const albumTypeExclude = pickRuleValues("album_type", "is_not");
     const yr = yearRule();
-    const fav = !isSeed && !!favoriteRule();
+    const fav = favoriteRule();
     const explRule = explicitRule();
     const explicit =
       explRule === undefined
@@ -447,11 +510,12 @@ export function useSmartPlaylistRulesForm(
       genre_ids: genreInclude.map((v) => v.id),
       artist_ids: artistInclude.map((v) => v.id),
       album_ids: albumInclude.map((v) => v.id),
-      favorites_only: fav,
+      folder_paths: folderInclude.map((v) => folderPath(v.id)),
+      favorites_only: !isSeed && fav?.operator === "is",
+      exclude_favorites: fav?.operator === "is_not",
       excluded_genre_ids: genreExclude.map((v) => v.id),
       excluded_artist_ids: artistExclude.map((v) => v.id),
       excluded_album_ids: albumExclude.map((v) => v.id),
-      excluded_track_uris: [],
       genre_names: Object.fromEntries(genreInclude.map((v) => [v.id, v.name])),
       artist_names: Object.fromEntries(
         artistInclude.map((v) => [v.id, v.name]),
@@ -467,7 +531,10 @@ export function useSmartPlaylistRulesForm(
         albumExclude.map((v) => [v.id, v.name]),
       ),
       logic: isSeed ? "AND" : logic.value,
-      limit: DEFAULT_LIMIT,
+      // the form has no control for these, so an edit keeps the stored values
+      limit: props.initialRules?.limit ?? DEFAULT_LIMIT,
+      excluded_track_uris: props.initialRules?.excluded_track_uris ?? [],
+      min_popularity: props.initialRules?.min_popularity,
       year_from: yr?.yearFrom ?? undefined,
       year_to: yr?.yearTo ?? undefined,
       album_types: albumTypeInclude
@@ -479,11 +546,17 @@ export function useSmartPlaylistRulesForm(
       explicit,
       min_duration: durationRule()?.minDuration ?? undefined,
       max_duration: durationRule()?.maxDuration ?? undefined,
-      last_played_before_value:
-        lastPlayedRule()?.lastPlayedBeforeValue ?? undefined,
-      last_played_before_unit:
-        lastPlayedRule()?.lastPlayedBeforeUnit ?? undefined,
     };
+
+    // Enforce both-or-neither invariant for last_played fields
+    const lastPlayed = lastPlayedRule();
+    if (
+      lastPlayed?.lastPlayedBeforeValue != null &&
+      lastPlayed?.lastPlayedBeforeUnit != null
+    ) {
+      final.last_played_before_value = lastPlayed.lastPlayedBeforeValue;
+      final.last_played_before_unit = lastPlayed.lastPlayedBeforeUnit;
+    }
 
     if (isSeed) {
       const trackUris: string[] = [];
@@ -518,6 +591,7 @@ export function useSmartPlaylistRulesForm(
         [
           "genre",
           "album_type",
+          "favorite",
           "explicit",
           "year",
           "duration",
@@ -531,6 +605,7 @@ export function useSmartPlaylistRulesForm(
         "album_type",
         "artist",
         "album",
+        "folder",
         "favorite",
         "explicit",
         "year",

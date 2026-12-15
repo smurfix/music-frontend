@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiCommandError } from "@/plugins/api/errors";
 
 const {
   mockGetMusicQuizInfo,
@@ -15,10 +16,12 @@ const {
   mockGetStoredPlayerName,
   mockClearStoredPlayerId,
   mockGetMusicQuizErrorMessage,
-  mockMarkJoinedGameEnded,
   mockWaitForApiInitialization,
+  mockHasSeenMusicQuizLanding,
+  mockStoreMusicQuizLandingSeen,
   storedPlayerId,
   storedPlayerName,
+  seenLandingPlayerIds,
   providerHandlers,
   unmountHandlers,
   participantContext,
@@ -37,10 +40,12 @@ const {
   mockGetStoredPlayerName: vi.fn(),
   mockClearStoredPlayerId: vi.fn(),
   mockGetMusicQuizErrorMessage: vi.fn(),
-  mockMarkJoinedGameEnded: vi.fn(),
   mockWaitForApiInitialization: vi.fn(),
+  mockHasSeenMusicQuizLanding: vi.fn(),
+  mockStoreMusicQuizLandingSeen: vi.fn(),
   storedPlayerId: { value: null as string | null },
   storedPlayerName: { value: "" },
+  seenLandingPlayerIds: new Set<string>(),
   providerHandlers: [] as Array<
     (event: { object_id?: string; data?: unknown }) => void
   >,
@@ -124,24 +129,16 @@ vi.mock("@/helpers/music_quiz", () => ({
   getStoredMusicQuizPlayerName: mockGetStoredPlayerName,
   clearStoredMusicQuizPlayerId: mockClearStoredPlayerId,
   getMusicQuizErrorMessage: mockGetMusicQuizErrorMessage,
-  isNoActiveGameError: (err: unknown) => {
-    const message = (
-      err instanceof Error ? err.message : typeof err === "string" ? err : ""
-    ).toLowerCase();
-    return (
-      message.includes("no active game") ||
-      message.includes("no active music quiz game") ||
-      (message.includes("no active") && message.includes("music quiz"))
-    );
-  },
+  hasSeenMusicQuizLanding: mockHasSeenMusicQuizLanding,
+  storeMusicQuizLandingSeen: mockStoreMusicQuizLandingSeen,
+  isNoActiveGameError: (err: unknown) =>
+    err instanceof ApiCommandError && err.error_code === 1001,
+  isUnknownPlayerError: (err: unknown) =>
+    err instanceof ApiCommandError && err.error_code === 1009,
 }));
 
 vi.mock("@/plugins/i18n", () => ({
   $t: (key: string) => key,
-}));
-
-vi.mock("@/helpers/music_quiz_guest_state", () => ({
-  markMusicQuizJoinedGameEnded: mockMarkJoinedGameEnded,
 }));
 
 import { EventType } from "@/plugins/api/interfaces";
@@ -376,9 +373,17 @@ describe("useMusicQuizPlayer", () => {
     mockGetStoredPlayerName.mockReset();
     mockClearStoredPlayerId.mockReset();
     mockGetMusicQuizErrorMessage.mockReset();
-    mockMarkJoinedGameEnded.mockReset();
     mockWaitForApiInitialization.mockReset();
     mockWaitForApiInitialization.mockResolvedValue(undefined);
+    mockHasSeenMusicQuizLanding.mockReset();
+    mockStoreMusicQuizLandingSeen.mockReset();
+    seenLandingPlayerIds.clear();
+    mockHasSeenMusicQuizLanding.mockImplementation((_context, playerId) =>
+      seenLandingPlayerIds.has(playerId),
+    );
+    mockStoreMusicQuizLandingSeen.mockImplementation((_context, playerId) => {
+      seenLandingPlayerIds.add(playerId);
+    });
     mockHeartbeatMusicQuiz.mockResolvedValue(true);
     mockGetStoredPlayerId.mockImplementation(() => storedPlayerId.value);
     mockGetStoredPlayerName.mockImplementation(() => storedPlayerName.value);
@@ -632,7 +637,9 @@ describe("useMusicQuizPlayer", () => {
 
   it("recovers from a stale player token by returning to the join/info state", async () => {
     storedPlayerId.value = "stale-player";
-    mockGetMusicQuizState.mockRejectedValue(new Error("player not found"));
+    mockGetMusicQuizState.mockRejectedValue(
+      new ApiCommandError("Speler niet gevonden.", 1009),
+    );
     mockGetMusicQuizInfo.mockResolvedValue(QUIZ_INFO);
 
     const player = useMusicQuizPlayer({ notifyError: vi.fn() });
@@ -645,10 +652,10 @@ describe("useMusicQuizPlayer", () => {
     expect(storedPlayerId.value).toBeNull();
   });
 
-  it("recovers from a no-active-game error (string rejection) without a toast", async () => {
+  it("recovers from a no-active-game error in any locale without a toast", async () => {
     storedPlayerId.value = "some-player";
     mockGetMusicQuizState.mockRejectedValue(
-      "There is no active Music Quiz game",
+      new ApiCommandError("Er is geen actief Music Quiz spel.", 1001),
     );
     mockGetMusicQuizInfo.mockResolvedValue(QUIZ_INFO);
     const notifyError = vi.fn();
@@ -683,10 +690,41 @@ describe("useMusicQuizPlayer", () => {
       object_id: "quiz-instance",
       data: { event: "game_updated", state: QUIZ_INFO },
     });
+    // The unjoined info refresh is debounced; let it fire.
+    await vi.advanceTimersByTimeAsync(300);
     await flushPromises();
 
     expect(player.gameRemoved.value).toBe(false);
     expect(player.info.value).toEqual(QUIZ_INFO);
+  });
+
+  it("coalesces a burst of unjoined updates into one background refresh without flashing loading", async () => {
+    mockGetMusicQuizInfo.mockResolvedValue(QUIZ_INFO);
+    const player = useMusicQuizPlayer({ notifyError: vi.fn() });
+    await flushPromises();
+
+    // Initial (foreground) load only.
+    expect(mockGetMusicQuizInfo).toHaveBeenCalledTimes(1);
+    expect(player.loading.value).toBe(false);
+
+    // A full lobby: many other players joining in quick succession.
+    for (let i = 0; i < 5; i++) {
+      providerHandlers[0]({
+        object_id: "quiz-instance",
+        data: { event: "game_updated", state: QUIZ_INFO },
+      });
+    }
+
+    // No extra fetch yet and no loading flash while the burst is in flight.
+    expect(mockGetMusicQuizInfo).toHaveBeenCalledTimes(1);
+    expect(player.loading.value).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(300);
+    await flushPromises();
+
+    // The whole burst collapsed into a single background refresh.
+    expect(mockGetMusicQuizInfo).toHaveBeenCalledTimes(2);
+    expect(player.loading.value).toBe(false);
   });
 
   it("ignores pending info after the game is removed", async () => {
@@ -705,7 +743,6 @@ describe("useMusicQuizPlayer", () => {
     await flushPromises();
 
     expect(player.gameRemoved.value).toBe(true);
-    expect(mockMarkJoinedGameEnded).toHaveBeenCalledOnce();
     expect(player.info.value).toBeNull();
     expect(player.playerId.value).toBeNull();
     expect(player.state.value).toBeNull();
@@ -806,12 +843,13 @@ describe("useMusicQuizPlayer", () => {
       data: { event: "game_removed" },
     });
     expect(player.gameRemoved.value).toBe(true);
-    expect(mockMarkJoinedGameEnded).toHaveBeenCalledOnce();
 
     providerHandlers[0]({
       object_id: "quiz-instance",
       data: { event: "game_updated", state: PUBLIC_STATE },
     });
+    // Now unjoined, so the info refresh is debounced; let it fire.
+    await vi.advanceTimersByTimeAsync(300);
     await flushPromises();
     expect(player.gameRemoved.value).toBe(false);
 
@@ -821,7 +859,6 @@ describe("useMusicQuizPlayer", () => {
     });
 
     expect(player.gameRemoved.value).toBe(false);
-    expect(mockMarkJoinedGameEnded).toHaveBeenCalledOnce();
   });
 
   it("only handles provider events from the active quiz instance", async () => {
@@ -1112,6 +1149,8 @@ describe("useMusicQuizPlayer", () => {
       object_id: "quiz-instance",
       data: { event: "game_updated", state: PUBLIC_STATE },
     });
+    // The unjoined info refresh (which drives the auto-join) is debounced.
+    await vi.advanceTimersByTimeAsync(300);
     await flushPromises();
 
     expect(mockJoinMusicQuiz).toHaveBeenCalledTimes(2);
@@ -1145,6 +1184,8 @@ describe("useMusicQuizPlayer", () => {
       object_id: "quiz-instance",
       data: { event: "game_updated", state: PUBLIC_STATE },
     });
+    // The unjoined info refresh (which drives the auto-join) is debounced.
+    await vi.advanceTimersByTimeAsync(300);
     await flushPromises();
 
     expect(mockJoinMusicQuiz).toHaveBeenCalledTimes(2);
@@ -1569,6 +1610,60 @@ describe("useMusicQuizPlayer", () => {
     expect(player.currentRound.value).toBeNull();
     expect(player.players.value).toEqual([]);
     expect(player.yourName.value).toBe("");
+  });
+
+  it("starts with the landing unseen when there is no active player", async () => {
+    mockGetMusicQuizInfo.mockResolvedValue(QUIZ_INFO);
+    const player = useMusicQuizPlayer({ notifyError: vi.fn() });
+    await flushPromises();
+
+    expect(player.landingSeen.value).toBe(false);
+  });
+
+  it("reflects the stored landing-seen flag for a reconnecting player", async () => {
+    storedPlayerId.value = "stored-player";
+    seenLandingPlayerIds.add("stored-player");
+    mockGetMusicQuizState.mockResolvedValue(PLAYER_STATE);
+
+    const player = useMusicQuizPlayer({ notifyError: vi.fn() });
+    await flushPromises();
+
+    expect(player.landingSeen.value).toBe(true);
+    expect(mockHasSeenMusicQuizLanding).toHaveBeenCalledWith(
+      participantContext,
+      "stored-player",
+    );
+  });
+
+  it("marks the landing seen for the joined player and persists it", async () => {
+    mockGetMusicQuizInfo.mockResolvedValue(QUIZ_INFO);
+    mockJoinMusicQuiz.mockResolvedValue({
+      player_id: "player-id",
+      state: PLAYER_STATE,
+    });
+    const player = useMusicQuizPlayer({ notifyError: vi.fn() });
+    await flushPromises();
+    await player.join("Player");
+
+    expect(player.landingSeen.value).toBe(false);
+
+    player.markLandingSeen();
+
+    expect(player.landingSeen.value).toBe(true);
+    expect(mockStoreMusicQuizLandingSeen).toHaveBeenCalledWith(
+      participantContext,
+      "player-id",
+    );
+  });
+
+  it("does not mark the landing seen without an active player", async () => {
+    const player = useMusicQuizPlayer({ notifyError: vi.fn() });
+    await flushPromises();
+
+    player.markLandingSeen();
+
+    expect(mockStoreMusicQuizLandingSeen).not.toHaveBeenCalled();
+    expect(player.landingSeen.value).toBe(false);
   });
 
   it("does not expose gameplay for an unknown answer type", async () => {

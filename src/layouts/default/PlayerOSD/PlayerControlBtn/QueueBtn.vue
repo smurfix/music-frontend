@@ -1,51 +1,46 @@
 <template>
   <Button
-    variant="icon"
-    :ripple="false"
-    icon
+    :variant="variant"
+    size="icon-lg"
     :aria-label="$t('tooltip.toggle_queue')"
     v-bind="$attrs"
-    :disabled="
-      !store.activePlayerQueue ||
-      !store.activePlayerId ||
-      (store.showFullscreenPlayer &&
-        !store.curQueueItem &&
-        !store.showQueueItems)
-    "
-    :color="activeColor"
-    @click="onClick"
+    :title="$t('tooltip.toggle_queue')"
+    :aria-expanded="active ? 'true' : 'false'"
+    :disabled="disabled"
+    :class="{ 'text-primary': active }"
+    @click="togglePlayerQueue"
   >
-    <ListVideo :size="size" />
+    <ListVideo
+      class="size-(--icon-size)"
+      :style="{ '--icon-size': `${size}px` }"
+    />
   </Button>
 </template>
 
 <script setup lang="ts">
 defineOptions({ inheritAttrs: false });
-import Button from "@/components/Button.vue";
+import { Button, type ButtonVariants } from "@/components/ui/button";
+import {
+  isPlayerQueueControlDisabled,
+  togglePlayerQueue,
+} from "@/helpers/player_queue";
 import { store } from "@/plugins/store";
 import { ListVideo } from "@lucide/vue";
 import { computed } from "vue";
 
 export interface Props {
   size?: number;
+  /** look of the button */
+  variant?: ButtonVariants["variant"];
 }
 
 withDefaults(defineProps<Props>(), {
   size: 20,
+  variant: "ghost",
 });
 
-const activeColor = computed(() =>
-  store.showFullscreenPlayer && store.showQueueItems ? "primary" : undefined,
+const active = computed(
+  () => store.showFullscreenPlayer && store.showQueueItems,
 );
-
-const onClick = function () {
-  if (store.showFullscreenPlayer && store.showQueueItems) {
-    store.showQueueItems = false;
-  } else if (store.showFullscreenPlayer && !store.showQueueItems) {
-    store.showQueueItems = true;
-  } else {
-    store.showQueueItems = true;
-    store.showFullscreenPlayer = true;
-  }
-};
+const disabled = computed(isPlayerQueueControlDisabled);
 </script>

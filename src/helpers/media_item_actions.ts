@@ -1,42 +1,63 @@
 // Shared handlers for the click/play/menu interactions on a media item,
 // dispatching to the details views and the item context menu.
+import { clickPlaysItem, readClickSetting } from "@/composables/clickActions";
+import { detailRoute } from "@/helpers/author_narrator";
+import { openExternalItem } from "@/helpers/open_external_item";
 import {
   showContextMenuForMediaItem,
   showPlayMenuForMediaItem,
 } from "@/layouts/default/ItemContextMenu.vue";
 import { api } from "@/plugins/api";
-import { itemIsAvailable } from "@/plugins/api/helpers";
+import { ApiCommandError } from "@/plugins/api/errors";
+import { isExternalItem, itemIsAvailable } from "@/plugins/api/helpers";
 import {
   BrowseFolder,
   MediaItemType,
   MediaItemTypeOrItemMapping,
   MediaType,
+  SortDirection,
+  SortField,
 } from "@/plugins/api/interfaces";
 import { $t } from "@/plugins/i18n";
 import router from "@/plugins/router";
 import { store } from "@/plugins/store";
 import { toast } from "vue-sonner";
 
+// Play behaviour is configured on the queue controller so every client resolves it
+// the same way; this is the value that differs from the (server) default.
+const PLAY_ACTION_PLAY_TRACK = "play_track";
+
 /**
  * Handle a click on the play button of a media item.
  *
  * posX/posY anchor the play menu, which is shown instead of playing directly
  * when there is no usable active player or when forceMenu is set. sortBy is the
- * sort order of the list the item was played from.
+ * sort order of the list the item was played from. A track within an album or
+ * playlist follows the configured play action: continue from that track, or
+ * play only the track itself. tracksSortBy is the order the item's own tracks
+ * are shown in, so an album or playlist played from its page plays that way.
  */
-export const handlePlayBtnClick = function (
+export const handlePlayBtnClick = async function (
   item: MediaItemTypeOrItemMapping,
   posX: number,
   posY: number,
   parentItem?: MediaItemType,
   forceMenu?: boolean,
   sortBy?: string,
+  tracksSortBy?: string,
+  sortField?: SortField,
+  sortDirection?: SortDirection,
+  tracksSortField?: SortField,
+  tracksSortDirection?: SortDirection,
 ) {
   // a failed play action must never be silent: without feedback the play
   // button appears dead (e.g. while the connection is re-establishing)
   const onPlayError = (err: Error) => {
     console.error("Play action failed:", err);
-    toast.error($t("play_failed"));
+    // a server error with a reason already got its own toast from the api
+    if (!(err instanceof ApiCommandError && err.details)) {
+      toast.error($t("play_failed"));
+    }
   };
   // we show the play menu for the item once (if playerTip has not been dismissed)
   if (!forceMenu && store.activePlayer?.available) {
@@ -46,32 +67,71 @@ export const handlePlayBtnClick = function (
         parentItem?.media_type == MediaType.ALBUM) &&
       store.activePlayerQueue
     ) {
-      // special case: playing a track from a playlist/album - play from here
-      api
-        .playMedia(parentItem.uri, undefined, item.item_id, undefined, sortBy)
-        .catch(onPlayError);
-      return;
+      // special case: playing a track within a playlist/album - continue from
+      // there, unless the user configured the play button to play just the track
+      const playAction = await readClickSetting(
+        parentItem.media_type == MediaType.PLAYLIST
+          ? "default_play_action_playlist_track"
+          : "default_play_action_album_track",
+      );
+      if (playAction != PLAY_ACTION_PLAY_TRACK) {
+        api
+          .playMedia(parentItem.uri, undefined, {
+            start_item: item.item_id,
+            ...(sortField
+              ? { sort_field: sortField, sort_direction: sortDirection }
+              : sortBy
+                ? { sort_by: sortBy }
+                : {}),
+          })
+          .catch(onPlayError);
+        return;
+      }
     }
     // else: play the item directly
-    api.playMedia(item).catch(onPlayError);
+    const playOptions = tracksSortField
+      ? {
+          sort_field: tracksSortField,
+          sort_direction: tracksSortDirection,
+        }
+      : tracksSortBy
+        ? { sort_by: tracksSortBy }
+        : undefined;
+    const playAction = playOptions
+      ? api.playMedia(item, undefined, playOptions)
+      : api.playMedia(item);
+    playAction.catch(onPlayError);
     return;
   }
-  showPlayMenuForMediaItem(item, parentItem, posX, posY).catch(onPlayError);
+  showPlayMenuForMediaItem(
+    item,
+    parentItem,
+    posX,
+    posY,
+    tracksSortBy,
+    tracksSortField,
+    tracksSortDirection,
+  ).catch(onPlayError);
 };
 
 /**
- * Handle a click on a media item, opening its details view.
+ * Handle a click on a media item, opening its details view or playing it.
  *
- * posX/posY anchor the menu for item types that show one instead.
+ * posX/posY anchor the menu for item types that show one instead. sortBy is
+ * the sort order of the list the item was clicked in, used when the click plays it.
  */
-export const handleMediaItemClick = function (
+export const handleMediaItemClick = async function (
   item: MediaItemTypeOrItemMapping,
   posX: number,
   posY: number,
   parentItem?: MediaItemType,
+  sortBy?: string,
+  sortField?: SortField,
+  sortDirection?: SortDirection,
 ) {
   // open menu when item is unavailable so the user has a way to remove/refresh the item
-  if (!itemIsAvailable(item)) {
+  // (an external item is looked up when it is opened or played)
+  if (!itemIsAvailable(item) && !isExternalItem(item)) {
     handleMenuBtnClick(item, posX, posY, undefined, false);
     return;
   }
@@ -87,13 +147,6 @@ export const handleMediaItemClick = function (
     return;
   }
 
-  // podcast episode has no details view so show play menu directly
-  // TODO: revisit this once we have a proper podcast episode details view
-  if (item.media_type == MediaType.PODCAST_EPISODE) {
-    handlePlayBtnClick(item, posX, posY, parentItem, true);
-    return;
-  }
-
   // open menu for collection items
   if (item.media_type == MediaType.COLLECTION) {
     router.push({
@@ -106,14 +159,24 @@ export const handleMediaItemClick = function (
     return;
   }
 
+  // play the item straight away if its configured click-action is "play"
+  if (clickPlaysItem(item)) {
+    return handlePlayBtnClick(
+      item,
+      posX,
+      posY,
+      parentItem,
+      undefined,
+      sortBy,
+      undefined,
+      sortField,
+      sortDirection,
+    );
+  }
+
   // all other: go to details view
-  router.push({
-    name: item.media_type,
-    params: {
-      itemId: item.item_id,
-      provider: item.provider,
-    },
-  });
+  if (isExternalItem(item)) return openExternalItem(item);
+  router.push(detailRoute(item));
 };
 
 /**
@@ -129,6 +192,8 @@ export const handleMenuBtnClick = function (
   parentItem?: MediaItemType,
   includePlayMenuItems = true,
   sortBy?: string,
+  sortField?: SortField,
+  sortDirection?: SortDirection,
 ) {
   const mediaItems: MediaItemTypeOrItemMapping[] = Array.isArray(item)
     ? item
@@ -141,5 +206,8 @@ export const handleMenuBtnClick = function (
     includePlayMenuItems,
     includePlayMenuItems,
     sortBy,
+    undefined,
+    sortField,
+    sortDirection,
   );
 };

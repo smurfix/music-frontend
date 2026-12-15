@@ -2,18 +2,7 @@
   <GuessTheSongReveal
     v-if="state.phase === 'reveal'"
     :round="currentRound"
-    :busy="true"
-    :is-ready="true"
-    :ready-label="$t('providers.music_quiz.ready')"
     :image-url="currentRoundImageUrl"
-    :show-lyrics="false"
-    :has-lyrics="false"
-    :lyrics="''"
-    :lrc-lyrics="''"
-    :lyrics-position="0"
-    lyrics-text-color="var(--foreground)"
-    :show-ready-button="false"
-    @ready="noop"
     @copy-title="copyCurrentRoundTitle"
   />
 </template>
@@ -24,6 +13,8 @@ import GuessTheSongReveal from "@/components/music-quiz/game-types/guess-the-son
 import type {
   MusicQuizGuessTheSongHostState,
   MusicQuizGuessTheSongRound,
+  MusicQuizTitleRevealHostState,
+  MusicQuizTitleRevealRound,
 } from "@/composables/music-quiz/useMusicQuiz";
 import { copyToClipboard, getMediaImageUrl } from "@/helpers/utils";
 import { $t } from "@/plugins/i18n";
@@ -33,8 +24,8 @@ import { toast } from "vue-sonner";
 const props =
   defineProps<
     MusicQuizHostGameAdapterProps<
-      MusicQuizGuessTheSongHostState,
-      MusicQuizGuessTheSongRound
+      MusicQuizGuessTheSongHostState | MusicQuizTitleRevealHostState,
+      MusicQuizGuessTheSongRound | MusicQuizTitleRevealRound
     >
   >();
 
@@ -48,9 +39,5 @@ async function copyCurrentRoundTitle() {
   if (!copied) {
     toast.error($t("providers.music_quiz.copy_music_name_failed"));
   }
-}
-
-function noop() {
-  // Read-only interaction.
 }
 </script>

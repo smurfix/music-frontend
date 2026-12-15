@@ -26,6 +26,7 @@
       <div class="queue-info">
         <MarqueeText class="queue-name">
           {{ title }}
+          <span v-if="version" class="opacity-60">({{ version }})</span>
         </MarqueeText>
         <MarqueeText class="queue-artist">
           {{ subtitle }}
@@ -53,7 +54,7 @@
           :style="{ '--btn-bg': boostBadgeColor }"
           @click.stop="$emit('boost', item)"
         >
-          <Spinner v-if="boosting" :size="16" />
+          <Spinner v-if="boosting" class="size-4" />
           <Rocket v-else :size="16" />
           {{ $t("providers.party.boost") }}
         </Button>
@@ -119,6 +120,8 @@ const imageUrl = computed(() => {
 const title = computed(() => {
   return props.item.media_item?.name || props.item.name;
 });
+
+const version = computed(() => props.item.media_item?.version);
 
 const subtitle = computed(() => {
   const mediaItem = props.item.media_item;

@@ -59,36 +59,40 @@
         <FieldLabel for="trivia-difficulty">
           {{ $t("providers.music_quiz.difficulty") }}
         </FieldLabel>
-        <NativeSelect
-          id="trivia-difficulty"
-          v-model="difficulty"
-          class="w-full"
-        >
-          <option value="easy">
-            {{ $t("providers.music_quiz.difficulty_easy") }}
-          </option>
-          <option value="normal">
-            {{ $t("providers.music_quiz.difficulty_normal") }}
-          </option>
-          <option value="hard">
-            {{ $t("providers.music_quiz.difficulty_hard") }}
-          </option>
-        </NativeSelect>
+        <Select v-model="difficulty">
+          <SelectTrigger id="trivia-difficulty" class="w-full">
+            <SelectValue>{{ difficultyLabel }}</SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem
+              v-for="option in difficultyOptions"
+              :key="option.value"
+              :value="option.value"
+            >
+              {{ option.label }}
+            </SelectItem>
+          </SelectContent>
+        </Select>
       </Field>
 
       <Field class="sm:col-span-2">
         <FieldLabel for="trivia-language">
           {{ $t("providers.music_quiz.question_language") }}
         </FieldLabel>
-        <NativeSelect id="trivia-language" v-model="language" class="w-full">
-          <option
-            v-for="option in languageOptions"
-            :key="option.value"
-            :value="option.value"
-          >
-            {{ option.label }}
-          </option>
-        </NativeSelect>
+        <Select v-model="language">
+          <SelectTrigger id="trivia-language" class="w-full">
+            <SelectValue>{{ languageLabel }}</SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem
+              v-for="option in languageOptions"
+              :key="option.value"
+              :value="option.value"
+            >
+              {{ option.label }}
+            </SelectItem>
+          </SelectContent>
+        </Select>
       </Field>
 
       <Field
@@ -110,35 +114,19 @@
         />
       </Field>
     </div>
-
-    <slot name="before-sources"></slot>
-
-    <MusicQuizSourceSelector
-      v-model="sourceUris"
-      input-id="trivia-source-search"
-    />
-
-    <Button
-      size="lg"
-      :disabled="busy || !canCreate || !sharedConfigValid"
-      @click="create"
-    >
-      <Brain class="size-4" />
-      {{ $t("create") }}
-    </Button>
   </div>
 </template>
 
 <script setup lang="ts">
-import MusicQuizSourceSelector from "@/components/music-quiz/MusicQuizSourceSelector.vue";
-import type {
-  MusicQuizSetupAdapterEmits,
-  MusicQuizSetupAdapterProps,
-  MusicQuizSetupAdapterSlots,
-} from "@/components/music-quiz/adapter_contracts";
-import { Button } from "@/components/ui/button";
+import type { MusicQuizSetupAdapterProps } from "@/components/music-quiz/adapter_contracts";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { NativeSelect } from "@/components/ui/native-select";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   NumberField,
   NumberFieldContent,
@@ -148,11 +136,12 @@ import {
 } from "@/components/ui/number-field";
 import { Switch } from "@/components/ui/switch";
 import type {
+  MusicQuizCreateRequest,
   MusicQuizDifficulty,
   MusicQuizTriviaConfig,
 } from "@/composables/music-quiz/useMusicQuiz";
+import { getMusicQuizDifficultyOptions } from "@/helpers/music_quiz";
 import { $t, canonicalizeLocale, getLocaleOptions, i18n } from "@/plugins/i18n";
-import { Brain } from "@lucide/vue";
 import { computed, ref } from "vue";
 
 const MIN_ROUNDS = 1;
@@ -162,11 +151,7 @@ const MAX_CHOICES = 8;
 const MIN_SECONDS = 1;
 const MAX_SECONDS = 300;
 
-const props = withDefaults(defineProps<MusicQuizSetupAdapterProps>(), {
-  sharedConfigValid: true,
-});
-defineSlots<MusicQuizSetupAdapterSlots>();
-const emit = defineEmits<MusicQuizSetupAdapterEmits>();
+const props = defineProps<MusicQuizSetupAdapterProps>();
 
 const roundCount = ref(5);
 const suggestionCount = ref(4);
@@ -174,14 +159,29 @@ const answerDuration = ref(30);
 const difficulty = ref<MusicQuizDifficulty>("normal");
 const language = ref(i18n.global.locale.value);
 const playRevealAudio = ref(true);
-const sourceUris = ref<string[]>([]);
-const canCreate = computed(() => sourceUris.value.length > 0);
+// A cleared number field leaves its value undefined.
+const rulesValid = computed(() =>
+  [roundCount.value, suggestionCount.value, answerDuration.value].every(
+    Number.isFinite,
+  ),
+);
 const languageOptions = computed(() =>
   getLocaleOptions(i18n.global.availableLocales, i18n.global.locale.value),
 );
+const difficultyOptions = computed(() => getMusicQuizDifficultyOptions());
+const difficultyLabel = computed(
+  () =>
+    difficultyOptions.value.find((option) => option.value === difficulty.value)
+      ?.label ?? "",
+);
+const languageLabel = computed(
+  () =>
+    languageOptions.value.find((option) => option.value === language.value)
+      ?.label ?? "",
+);
 
-function create() {
-  if (!canCreate.value || !props.sharedConfigValid) return;
+/** These settings as a create request for the given music. */
+function buildRequest(uris: string[]): MusicQuizCreateRequest {
   const config: MusicQuizTriviaConfig = {
     language: canonicalizeLocale(language.value),
     play_reveal_audio: playRevealAudio.value,
@@ -189,13 +189,15 @@ function create() {
     suggestion_count: suggestionCount.value,
     answer_duration: answerDuration.value,
     difficulty: difficulty.value,
-    source_uris: sourceUris.value,
+    source_uris: uris,
     include_similar_music: props.includeSimilarMusic,
   };
-  emit("create", {
+  return {
     quiz_type: "trivia",
     answer_type: "multiple_choice",
     config,
-  });
+  };
 }
+
+defineExpose({ buildRequest, rulesValid });
 </script>

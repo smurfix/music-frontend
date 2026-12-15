@@ -1,24 +1,29 @@
-import { MediaType, type Artist, type Track } from "@/plugins/api/interfaces";
+import type { Artist, Track } from "@/plugins/api/interfaces";
 import type { MusicAssistantApi } from "@/plugins/api";
-import { providerMapping } from "../fixtures/providerMapping";
+import { artist } from "../fixtures/artist";
+import { track } from "../fixtures/track";
 import { $t } from "@/plugins/i18n";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockGetArtistTracks, mockToast } = vi.hoisted(() => {
-  return {
-    mockGetArtistTracks: vi.fn<MusicAssistantApi["getArtistTracks"]>(),
-    mockToast: {
-      success: vi.fn(),
-      error: vi.fn(),
-      warning: vi.fn(),
-      info: vi.fn(),
-    },
-  };
-});
+const { mockGetArtistTracks, mockGetArtistTopTracks, mockToast } = vi.hoisted(
+  () => {
+    return {
+      mockGetArtistTracks: vi.fn<MusicAssistantApi["getArtistTracks"]>(),
+      mockGetArtistTopTracks: vi.fn<MusicAssistantApi["getArtistTopTracks"]>(),
+      mockToast: {
+        success: vi.fn(),
+        error: vi.fn(),
+        warning: vi.fn(),
+        info: vi.fn(),
+      },
+    };
+  },
+);
 
 vi.mock("@/plugins/api", () => ({
   default: {
     getArtistTracks: mockGetArtistTracks,
+    getArtistTopTracks: mockGetArtistTopTracks,
   },
 }));
 
@@ -31,6 +36,7 @@ import { useGuestArtistTracks } from "@/composables/guest/useGuestArtistTracks";
 describe("useGuestArtistTracks", () => {
   beforeEach(() => {
     mockGetArtistTracks.mockReset();
+    mockGetArtistTopTracks.mockReset();
     mockToast.error.mockReset();
   });
 
@@ -41,23 +47,58 @@ describe("useGuestArtistTracks", () => {
     const { selectedArtist, artistTracks, loadingArtistTracks, selectArtist } =
       useGuestArtistTracks();
 
-    const artist = {
-      item_id: "artist-id",
-      provider: "library",
-      provider_mappings: [
-        providerMapping({
-          item_id: "mapping-id",
-          provider_instance: "provider-1",
-        }),
-      ],
-    } as unknown as Artist;
+    const libraryArtist = artistFixture("artist-id");
 
-    await selectArtist(artist);
+    await selectArtist(libraryArtist);
 
     expect(loadingArtistTracks.value).toBe(false);
-    expect(selectedArtist.value).toStrictEqual(artist);
-    expect(mockGetArtistTracks).toHaveBeenCalledWith("artist-id", "library");
+    expect(selectedArtist.value).toStrictEqual(libraryArtist);
+    expect(mockGetArtistTracks).toHaveBeenCalledWith(
+      "artist-id",
+      "library",
+      undefined,
+      undefined,
+      0,
+    );
     expect(artistTracks.value).toEqual(tracks);
+    expect(mockGetArtistTopTracks).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the top tracks when the artist lists no tracks", async () => {
+    const topTracks = [trackFixture("top1")];
+    mockGetArtistTracks.mockResolvedValueOnce([]);
+    mockGetArtistTopTracks.mockResolvedValueOnce(topTracks);
+
+    const { artistTracks, loadingArtistTracks, selectArtist } =
+      useGuestArtistTracks();
+
+    await selectArtist(artistFixture("artist-id"));
+
+    expect(mockGetArtistTopTracks).toHaveBeenCalledWith("artist-id", "library");
+    expect(artistTracks.value).toEqual(topTracks);
+    expect(loadingArtistTracks.value).toBe(false);
+  });
+
+  it("ignores the top tracks of a selection that was cleared meanwhile", async () => {
+    let resolveTopTracks!: (tracks: Track[]) => void;
+    mockGetArtistTracks.mockResolvedValueOnce([]);
+    mockGetArtistTopTracks.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveTopTracks = resolve;
+      }),
+    );
+
+    const { selectedArtist, artistTracks, selectArtist, clearArtistSelection } =
+      useGuestArtistTracks();
+
+    const pending = selectArtist(artist());
+    await vi.waitFor(() => expect(mockGetArtistTopTracks).toHaveBeenCalled());
+    clearArtistSelection();
+    resolveTopTracks([trackFixture("top1")]);
+    await pending;
+
+    expect(selectedArtist.value).toBeNull();
+    expect(artistTracks.value).toEqual([]);
   });
 
   it("handles artist selection errors and shows snackbar", async () => {
@@ -68,12 +109,7 @@ describe("useGuestArtistTracks", () => {
     const { selectedArtist, artistTracks, loadingArtistTracks, selectArtist } =
       useGuestArtistTracks();
 
-    const artist = {
-      item_id: "artist-id",
-      provider: "library",
-    } as unknown as Artist;
-
-    await selectArtist(artist);
+    await selectArtist(artist());
 
     expect(loadingArtistTracks.value).toBe(false);
     expect(selectedArtist.value).toBeNull();
@@ -89,10 +125,7 @@ describe("useGuestArtistTracks", () => {
     const { selectedArtist, artistTracks, selectArtist, clearArtistSelection } =
       useGuestArtistTracks();
 
-    await selectArtist({
-      item_id: "artist-id",
-      provider: "library",
-    } as unknown as Artist);
+    await selectArtist(artist());
     clearArtistSelection();
 
     expect(selectedArtist.value).toBeNull();
@@ -115,10 +148,7 @@ describe("useGuestArtistTracks", () => {
       clearArtistSelection,
     } = useGuestArtistTracks();
 
-    const pending = selectArtist({
-      item_id: "artist-id",
-      provider: "library",
-    } as unknown as Artist);
+    const pending = selectArtist(artist());
     clearArtistSelection();
     expect(loadingArtistTracks.value).toBe(false);
 
@@ -143,40 +173,27 @@ describe("useGuestArtistTracks", () => {
     const { selectedArtist, artistTracks, selectArtist } =
       useGuestArtistTracks();
 
-    const first = selectArtist({
-      name: "First",
-      item_id: "a1",
-      provider: "library",
-    } as unknown as Artist);
-    const second = selectArtist({
-      name: "Second",
-      item_id: "a2",
-      provider: "library",
-    } as unknown as Artist);
+    const first = selectArtist(artistFixture("a1", "First"));
+    const second = selectArtist(artistFixture("a2", "Second"));
     await second;
     resolveFirst([trackFixture("first-track")]);
     await first;
 
-    expect((selectedArtist.value as unknown as { name: string }).name).toBe(
-      "Second",
-    );
+    expect(selectedArtist.value?.name).toBe("Second");
     expect(artistTracks.value).toEqual(secondTracks);
   });
 });
 
-function trackFixture(itemId: string): Track {
-  return {
+function artistFixture(itemId: string, name = itemId): Artist {
+  return artist({
     item_id: itemId,
-    provider: "library",
+    name,
+  });
+}
+
+function trackFixture(itemId: string): Track {
+  return track({
+    item_id: itemId,
     name: itemId,
-    uri: `library://track/${itemId}`,
-    is_playable: true,
-    media_type: MediaType.TRACK,
-    provider_mappings: [],
-    metadata: {},
-    favorite: false,
-    duration: 200,
-    artists: [],
-    album: null,
-  };
+  });
 }

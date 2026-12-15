@@ -1,6 +1,11 @@
 <template>
-  <div class="flex h-full flex-col p-6 pb-40">
-    <Card class="flex flex-1 flex-col gap-0 overflow-hidden py-0 min-h-0">
+  <div
+    class="flex flex-col gap-6 p-6 pb-40 max-md:gap-5 max-md:px-3 max-md:pt-4"
+  >
+    <SettingsPageHeader page="diagnostics" />
+    <UnsupportedInstallBanner />
+    <UnsupportedCpuBanner />
+    <Card class="gap-0 overflow-hidden py-0">
       <CardHeader class="shrink-0 border-b px-6 py-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -9,7 +14,7 @@
               {{ $t("settings.auto_refresh_log") }}
             </Label>
           </div>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
             <Button
               variant="outline"
               size="sm"
@@ -67,6 +72,8 @@
         </template>
       </CardContent>
     </Card>
+
+    <SettingsPageForm page="diagnostics" embedded />
   </div>
 </template>
 
@@ -74,22 +81,34 @@
 import { AlertCircle, Download, RefreshCw, Stethoscope } from "@lucide/vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
+import UnsupportedCpuBanner from "@/components/UnsupportedCpuBanner.vue";
+import UnsupportedInstallBanner from "@/components/UnsupportedInstallBanner.vue";
+import SettingsPageForm from "@/components/settings/SettingsPageForm.vue";
+import SettingsPageHeader from "@/components/settings/SettingsPageHeader.vue";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
+import { $t } from "@/plugins/i18n";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/plugins/api";
+import { useDiagnosticsDownload } from "@/composables/useDiagnosticsDownload";
+import { saveFile } from "@/helpers/save_file";
 
 const logContent = ref("");
 const loading = ref(true);
 const refreshing = ref(false);
 const error = ref("");
 const autoRefresh = ref(true);
-const downloadingDiagnostics = ref(false);
+const { downloading: downloadingDiagnostics, downloadDiagnostics } =
+  useDiagnosticsDownload();
 const logContainer = ref<HTMLDivElement | null>(null);
 const maxLines = 150;
 let refreshInterval: ReturnType<typeof setInterval> | null = null;
+
+// Set by the unmount hook, so the startup below can tell that the view it is
+// setting things up for is already gone.
+let unmounted = false;
 
 const displayContent = computed(() => {
   const lines = logContent.value.split("\n");
@@ -130,7 +149,8 @@ const fetchLogs = async (isRefresh = false) => {
       setTimeout(() => scrollToBottom(), 100);
     }
   } catch (e: unknown) {
-    error.value = e instanceof Error ? e.message : "Failed to load server logs";
+    error.value =
+      e instanceof Error ? e.message : $t("settings.server_logs_load_failed");
     console.error("Error loading logs:", e);
   } finally {
     loading.value = false;
@@ -142,15 +162,24 @@ const refreshLog = () => {
   fetchLogs(true);
 };
 
-const saveFile = (blob: Blob, filename: string) => {
-  const url = window.URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.URL.revokeObjectURL(url);
+// True while the user has a non-collapsed text selection inside the log
+// container (e.g. mid-drag or an unfinished copy).
+const hasActiveLogSelection = () => {
+  const container = logContainer.value;
+  if (!container) return false;
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+    return false;
+  }
+  return container.contains(selection.getRangeAt(0).commonAncestorContainer);
+};
+
+// Auto-refresh replaces the <pre> text node and scrolls to the bottom, which
+// destroys any in-progress selection. Skip the tick while a selection is
+// active; the next tick after the user is done picks up the new content.
+const autoRefreshTick = () => {
+  if (hasActiveLogSelection()) return;
+  fetchLogs(true);
 };
 
 const downloadLog = async () => {
@@ -162,34 +191,9 @@ const downloadLog = async () => {
   }
 };
 
-const downloadDiagnostics = async () => {
-  downloadingDiagnostics.value = true;
-  try {
-    const report = await api.sendCommand<Record<string, unknown>>(
-      "diagnostics/get",
-      { include_log_tail: true },
-    );
-    const timestamp = new Date()
-      .toISOString()
-      .slice(0, 19)
-      .replace("T", "-")
-      .replaceAll(":", "");
-    saveFile(
-      new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }),
-      `music-assistant-diagnostics-${timestamp}.json`,
-    );
-  } catch (e) {
-    console.error("Error downloading diagnostics:", e);
-  } finally {
-    downloadingDiagnostics.value = false;
-  }
-};
-
 watch(autoRefresh, (enabled) => {
   if (enabled) {
-    refreshInterval = setInterval(() => {
-      fetchLogs(true);
-    }, 5000);
+    refreshInterval = setInterval(autoRefreshTick, 5000);
   } else {
     if (refreshInterval) {
       clearInterval(refreshInterval);
@@ -200,14 +204,19 @@ watch(autoRefresh, (enabled) => {
 
 onMounted(async () => {
   await fetchLogs(false);
-  if (autoRefresh.value) {
-    refreshInterval = setInterval(() => {
-      fetchLogs(true);
-    }, 5000);
+  // The first fetch can outlast the view, and the unmount hook only reaches
+  // what was already set up by the time it ran.
+  if (unmounted) return;
+
+  // The auto-refresh watcher arms this interval too, and only the handle held
+  // here is the one the unmount hook clears.
+  if (autoRefresh.value && !refreshInterval) {
+    refreshInterval = setInterval(autoRefreshTick, 5000);
   }
 });
 
 onUnmounted(() => {
+  unmounted = true;
   if (refreshInterval) {
     clearInterval(refreshInterval);
   }
@@ -229,5 +238,10 @@ onUnmounted(() => {
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;
+  /* Opt back in to text selection: global.css disables user-select
+     app-wide, but log output must be copyable. */
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
 }
 </style>

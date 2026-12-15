@@ -1,48 +1,47 @@
 <template>
-  <section class="edit-queue-config">
-    <v-card class="header-card mb-4" elevation="0">
-      <div class="header-content">
-        <div class="header-icon">
-          <v-icon size="32" color="primary">mdi-tune</v-icon>
-        </div>
-        <div class="header-info">
-          <h2 class="header-title">{{ $t("settings.queue_settings") }}</h2>
-          <p class="header-description">{{ queueName }}</p>
-        </div>
-      </div>
-    </v-card>
+  <section class="p-6 max-md:px-3 max-md:py-4">
+    <SettingsHeaderCard
+      :icon="CirclePlay"
+      :title="$t('settings.playback.title')"
+      :description="queueName"
+      :documentation-url="documentationUrl"
+      @reset-to-defaults="resetToDefaults"
+    />
 
     <!-- Global queue settings hint -->
     <div
-      class="border-primary/20 bg-primary/5 mb-4 flex flex-wrap items-center gap-4 rounded-xl border px-4 py-3"
+      class="border-primary/20 bg-primary/5 flex flex-wrap items-center gap-4 rounded-xl border px-4 py-3 max-md:mb-4 md:mb-6"
     >
       <Info class="text-primary size-5 shrink-0" />
-      <p class="text-muted-foreground m-0 flex-1 text-sm">
+      <p class="text-muted-foreground m-0 grow basis-48 text-sm">
         {{ $t("settings.queue_global_settings_hint") }}
       </p>
       <Button as-child variant="outline" size="sm">
-        <RouterLink to="/settings/editcore/player_queues" class="no-underline">
+        <RouterLink :to="settingsPageRoute('playback')">
           {{ $t("settings.queue_global_settings_link") }}
         </RouterLink>
       </Button>
     </div>
 
+    <!-- the form compares against the values it first got, so another queue gets a form of its own -->
     <edit-config
       v-if="config"
+      :key="config.queue_id"
+      ref="editConfig"
       :config-entries="allConfigEntries"
       :disabled="false"
       @submit="onSubmit"
       @immediate-apply="onImmediateApply"
     />
 
-    <v-overlay
-      v-model="loading"
-      scrim="true"
-      persistent
-      class="loading-overlay"
+    <!-- z-index clears the player bar (2001), which floats above page content -->
+    <div
+      v-if="loading"
+      data-testid="loading-overlay"
+      class="fixed inset-0 z-[2100] flex items-center justify-center bg-background/80"
     >
-      <v-progress-circular indeterminate size="64" color="primary" />
-    </v-overlay>
+      <Spinner class="size-16" />
+    </div>
   </section>
 </template>
 
@@ -50,15 +49,23 @@
 import { api } from "@/plugins/api";
 import { ConfigValueType, PlayerQueueConfig } from "@/plugins/api/interfaces";
 import { Button } from "@/components/ui/button";
-import { Info } from "@lucide/vue";
+import { Spinner } from "@/components/ui/spinner";
+import { goBack } from "@/helpers/navigation";
+import { settingsPageRoute } from "@/helpers/settings_sections";
+import { getExternalLinkUrl } from "@/helpers/utils";
+import { CirclePlay, Info } from "@lucide/vue";
 import { computed, ref, watch } from "vue";
 import { RouterLink, useRouter } from "vue-router";
-import { toast } from "vue-sonner";
 import EditConfig from "./EditConfig.vue";
+import SettingsHeaderCard from "./SettingsHeaderCard.vue";
+
+const QUEUE_DOCS_URL =
+  "https://music-assistant.io/settings/individual-player/#playback-settings";
 
 // global refs
 const router = useRouter();
 const config = ref<PlayerQueueConfig>();
+const editConfig = ref<InstanceType<typeof EditConfig>>();
 const loading = ref(false);
 
 // props
@@ -76,6 +83,9 @@ const queueName = computed(
   () => api.queues[props.queueId || ""]?.display_name || props.queueId,
 );
 
+// the docs of a beta server live on the beta site
+const documentationUrl = computed(() => getExternalLinkUrl(QUEUE_DOCS_URL));
+
 // watchers
 watch(
   () => props.queueId,
@@ -88,15 +98,20 @@ watch(
 );
 
 // methods
+const resetToDefaults = function () {
+  editConfig.value?.resetToDefaults();
+};
+
 const onSubmit = async function (values: Record<string, ConfigValueType>) {
   loading.value = true;
   api
     .savePlayerQueueConfig(props.queueId!, values)
     .then(() => {
-      router.back();
+      goBack(router, { name: "playersettings" });
     })
-    .catch((err) => {
-      toast.error(err.message || err);
+    .catch(() => {
+      // the api reports the failure itself
+      editConfig.value?.saveFailed();
     })
     .finally(() => {
       loading.value = false;
@@ -110,72 +125,12 @@ const onImmediateApply = async function (
   await api
     .savePlayerQueueConfig(props.queueId!, values)
     .then((updatedConfig) => {
-      for (const [key, entry] of Object.entries(updatedConfig.values)) {
-        config.value!.values[key] = entry;
-      }
+      // the edits that wait for a save stay; without a form there are none
+      config.value!.values =
+        editConfig.value?.mergeStoredEntries(updatedConfig.values) ??
+        updatedConfig.values;
     })
-    .catch((err) => {
-      toast.error(err.message || err);
-    });
+    // the api reports the failure itself
+    .catch(() => {});
 };
 </script>
-
-<style scoped>
-.edit-queue-config {
-  padding: 16px;
-}
-
-.header-card {
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.12);
-  border-radius: 12px;
-}
-
-.header-content {
-  display: flex;
-  gap: 20px;
-  padding: 24px;
-}
-
-.header-icon {
-  flex-shrink: 0;
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  background: rgba(var(--v-theme-primary), 0.1);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.header-info {
-  flex: 1;
-  min-width: 0;
-}
-
-.header-title {
-  font-size: 1.25rem;
-  font-weight: 600;
-  margin: 0 0 8px 0;
-  color: rgb(var(--v-theme-on-surface));
-}
-
-.header-description {
-  font-size: 0.875rem;
-  color: rgba(var(--v-theme-on-surface), 0.7);
-  margin: 0;
-  line-height: 1.5;
-}
-
-.loading-overlay {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-@media (max-width: 600px) {
-  .header-content {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-}
-</style>

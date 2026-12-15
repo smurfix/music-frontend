@@ -78,16 +78,17 @@ export function useAudioAnalysisCoverage(): {
             "audio_analysis/coverage",
             { aa_domain: meta.domain },
           );
-          const total = cov.analyzed + cov.pending;
+          const analyzed = Math.max(0, cov.analyzed - cov.stale_version);
+          const total = analyzed + cov.pending;
           return {
             ...emptyRow(meta),
             available: true,
-            analyzed: cov.analyzed,
+            analyzed,
             pending: cov.pending,
             staleVersion: cov.stale_version,
             analysisVersion: cov.analysis_version,
-            coveragePct:
-              total > 0 ? Math.round((cov.analyzed / total) * 100) : 0,
+            // rounded down, so only a module with nothing waiting shows 100%
+            coveragePct: total > 0 ? Math.floor((analyzed / total) * 100) : 0,
             hasData: total > 0,
           } satisfies ProviderCoverageRow;
         } catch {

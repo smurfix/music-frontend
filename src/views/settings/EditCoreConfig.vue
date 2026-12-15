@@ -1,28 +1,21 @@
 <template>
-  <section class="edit-core-config">
-    <div v-if="config && api.providerManifests[config.domain]">
-      <!-- Header card -->
-      <v-card class="header-card mb-4" elevation="0">
-        <div class="header-content">
-          <div class="header-icon">
-            <v-icon size="32" color="primary">{{
-              getCoreIcon(config.domain)
-            }}</v-icon>
-          </div>
-          <div class="header-info">
-            <h2 class="header-title">
-              {{ getItemTitle(config) }}
-            </h2>
-            <p class="header-description">
-              {{ getItemDescription(config) }}
-            </p>
-          </div>
-        </div>
-      </v-card>
-    </div>
+  <section class="p-6 max-md:px-3 max-md:py-4">
+    <SettingsHeaderCard
+      v-if="config && api.providerManifests[config.domain]"
+      :icon="Settings2"
+      :title="moduleName"
+      :description="api.providerManifests[config.domain].description"
+      :documentation-url="
+        getExternalLinkUrl(api.providerManifests[config.domain].documentation)
+      "
+      @reset-to-defaults="resetToDefaults"
+    />
 
+    <!-- the form compares against the values it first got, so another module gets a form of its own -->
     <edit-config
       v-if="config"
+      :key="config.domain"
+      ref="editConfig"
       :config-entries="allConfigEntries"
       :disabled="false"
       @submit="onSubmit"
@@ -30,31 +23,42 @@
       @immediate-apply="onImmediateApply"
     />
 
-    <v-overlay
-      v-model="loading"
-      scrim="true"
-      persistent
-      class="loading-overlay"
+    <!-- z-index clears the player bar (2001), which floats above page content -->
+    <div
+      v-if="loading"
+      data-testid="loading-overlay"
+      class="fixed inset-0 z-[2100] flex items-center justify-center bg-background/80"
     >
-      <v-progress-circular indeterminate size="64" color="primary" />
-    </v-overlay>
+      <Spinner class="size-16" />
+    </div>
   </section>
 </template>
 
 <script setup lang="ts">
+import { Spinner } from "@/components/ui/spinner";
 import { useConfigAction } from "@/composables/useConfigAction";
+import { coreModuleName } from "@/helpers/core_modules";
+import { goBack } from "@/helpers/navigation";
+import { LOG_LEVEL_KEY } from "@/helpers/settings_pages";
+import { getExternalLinkUrl } from "@/helpers/utils";
 import { api } from "@/plugins/api";
 import { ConfigValueType, CoreConfig } from "@/plugins/api/interfaces";
+import { Settings2 } from "@lucide/vue";
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
-import { toast } from "vue-sonner";
 import EditConfig from "./EditConfig.vue";
+import SettingsHeaderCard from "./SettingsHeaderCard.vue";
+
+/**
+ * The settings of a core module that no settings page shows.
+ */
 
 // global refs
 const router = useRouter();
 const { t } = useI18n();
 const config = ref<CoreConfig>();
+const editConfig = ref<InstanceType<typeof EditConfig>>();
 const loading = ref(false);
 
 // props
@@ -70,6 +74,16 @@ const allConfigEntries = computed(() => {
   return Object.values(config.value.values);
 });
 
+const moduleName = computed(() =>
+  config.value
+    ? coreModuleName(
+        config.value.domain,
+        (key) => t(key),
+        api.providerManifests[config.value.domain]?.name,
+      )
+    : "",
+);
+
 // watchers
 watch(
   () => props.domain,
@@ -81,33 +95,19 @@ watch(
   { immediate: true },
 );
 
+// Diagnostics sets the log level of every module; hidden from the form rather
+// than left out, so EditConfig still saves its value
+watch(
+  () => config.value?.values[LOG_LEVEL_KEY],
+  (logLevel) => {
+    if (logLevel) logLevel.hidden = true;
+  },
+  { immediate: true },
+);
+
 // methods
-const getItemTitle = (item: CoreConfig) => {
-  // Try translation first, fall back to manifest
-  const translated = t(`settings.core_module.${item.domain}.name`);
-  // If translation returns the key itself, it doesn't exist - use manifest
-  return translated !== `settings.core_module.${item.domain}.name`
-    ? translated
-    : api.providerManifests[item.domain].name;
-};
-
-const getItemDescription = (item: CoreConfig) => {
-  const translated = t(`settings.core_module.${item.domain}.description`);
-  return translated !== `settings.core_module.${item.domain}.description`
-    ? translated
-    : api.providerManifests[item.domain].description;
-};
-
-const getCoreIcon = (domain: string): string => {
-  const iconMap: Record<string, string> = {
-    streams: "mdi-radio-tower",
-    players: "mdi-speaker-multiple",
-    metadata: "mdi-tag-multiple",
-    music: "mdi-music",
-    webserver: "mdi-web",
-    cache: "mdi-cached",
-  };
-  return iconMap[domain] || "mdi-cog";
+const resetToDefaults = function () {
+  editConfig.value?.resetToDefaults();
 };
 
 const onSubmit = async function (values: Record<string, ConfigValueType>) {
@@ -116,10 +116,11 @@ const onSubmit = async function (values: Record<string, ConfigValueType>) {
   api
     .saveCoreConfig(config.value!.domain, values)
     .then(() => {
-      router.push({ name: "systemsettings" });
+      goBack(router, { name: "systemsettings" });
     })
-    .catch((err) => {
-      toast.error(err.message || err);
+    .catch(() => {
+      // the api reports the failure itself
+      editConfig.value?.saveFailed();
     })
     .finally(() => {
       loading.value = false;
@@ -132,9 +133,10 @@ const onImmediateApply = async function (
   // Immediately apply a config value change to the backend
   // and refresh the local config with the server response
   const updatedConfig = await api.saveCoreConfig(config.value!.domain, values);
-  for (const [key, entry] of Object.entries(updatedConfig.values)) {
-    config.value!.values[key] = entry;
-  }
+  // the edits that wait for a save stay; without a form there are none
+  config.value!.values =
+    editConfig.value?.mergeStoredEntries(updatedConfig.values) ??
+    updatedConfig.values;
 };
 
 const { onAction } = useConfigAction({
@@ -145,63 +147,3 @@ const { onAction } = useConfigAction({
   saveValues: (values) => api.saveCoreConfig(config.value!.domain, values),
 });
 </script>
-
-<style scoped>
-.edit-core-config {
-  padding: 16px;
-}
-
-.header-card {
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.12);
-  border-radius: 12px;
-}
-
-.header-content {
-  display: flex;
-  gap: 20px;
-  padding: 24px;
-}
-
-.header-icon {
-  flex-shrink: 0;
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  background: rgba(var(--v-theme-primary), 0.1);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.header-info {
-  flex: 1;
-  min-width: 0;
-}
-
-.header-title {
-  font-size: 1.25rem;
-  font-weight: 600;
-  margin: 0 0 8px 0;
-  color: rgb(var(--v-theme-on-surface));
-}
-
-.header-description {
-  font-size: 0.875rem;
-  color: rgba(var(--v-theme-on-surface), 0.7);
-  margin: 0;
-  line-height: 1.5;
-}
-
-.loading-overlay {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-@media (max-width: 600px) {
-  .header-content {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-}
-</style>

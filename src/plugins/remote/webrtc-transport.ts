@@ -7,7 +7,11 @@
  * Security: Uses DTLS certificate pinning for server authentication.
  */
 
-import { BaseTransport, TransportState } from "./transport";
+import {
+  BaseTransport,
+  MessageTooLargeError,
+  TransportState,
+} from "./transport";
 import { SignalingClient, IceServerConfig } from "./signaling";
 import {
   verifyAndSanitizeSdp,
@@ -49,11 +53,30 @@ const FALLBACK_ICE_SERVERS: IceServerConfig[] = [
 // otherwise a flapping loop (which briefly connects) keeps backoff flat.
 const STABLE_CONNECTION_THRESHOLD_MS = 5000;
 
+// Proxied HTTP requests (album art, previews) get their own channel so their large
+// payloads don't hold up API messages.
+const HTTP_PROXY_CHANNEL_LABEL = "http_proxy";
+
+// Must match the server gateway (remote_access/gateway.py), which shares this frame format.
+const DATA_CHANNEL_CHUNK_SIZE = 64 * 1024;
+const DATA_CHANNEL_CHUNK_OVERHEAD = 128;
+const CHUNK_FRAME_TYPE = "__chunk__";
+// The gateway closes the session on a message of this size or more, so refuse it here.
+const DATA_CHANNEL_INBOUND_MAX_BYTES = 4 * 1024 * 1024;
+// Base64 encodes every 3 bytes as 4 characters.
+const BASE64_BYTES_PER_GROUP = 3;
+const BASE64_CHARS_PER_GROUP = 4;
+// JavaScriptCore caps a call at about 64K arguments, so bytes are spread in slices.
+const FROM_CHAR_CODE_SLICE = 8192;
+
 export class WebRTCTransport extends BaseTransport {
   private options: Required<WebRTCTransportOptions>;
   private signaling: SignalingClient;
   private peerConnection: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
+  private httpProxyChannel: RTCDataChannel | null = null;
+  // The proxy channel is negotiated at most once per connection.
+  private httpProxyChannelRequested = false;
   private iceCandidateBuffer: RTCIceCandidateInit[] = [];
   private remoteDescriptionSet = false;
   private reconnectAttempts = 0;
@@ -71,6 +94,8 @@ export class WebRTCTransport extends BaseTransport {
         body: Uint8Array;
       }) => void;
       reject: (error: Error) => void;
+      // requests sent on the proxy channel die with it, unlike those on the API channel
+      onProxyChannel: boolean;
     }
   >();
   // Reassembly buffers for oversized messages the server splits into chunks, keyed by group id.
@@ -78,6 +103,16 @@ export class WebRTCTransport extends BaseTransport {
     number,
     { count: number; parts: string[]; received: number }
   >();
+  private chunkGroupSeq = 0;
+  // Response being reassembled on the proxy channel: its header, then raw body frames.
+  private pendingProxyBody: {
+    id: string;
+    status: number;
+    headers: Record<string, string>;
+    size: number;
+    parts: Uint8Array[];
+    received: number;
+  } | null = null;
   // ICE servers received from the signaling server (provided by MA server)
   private iceServers: IceServerConfig[] = [];
 
@@ -170,7 +205,55 @@ export class WebRTCTransport extends BaseTransport {
     if (!this.dataChannel || this.dataChannel.readyState !== "open") {
       throw new Error("DataChannel is not open");
     }
-    this.dataChannel.send(data);
+    const bytes = new TextEncoder().encode(data);
+    if (bytes.length >= DATA_CHANNEL_INBOUND_MAX_BYTES) {
+      throw new MessageTooLargeError();
+    }
+    // Chunk only what cannot go whole: an older gateway closes the session on a chunk frame.
+    const limit =
+      this.peerConnection?.sctp?.maxMessageSize ?? DATA_CHANNEL_CHUNK_SIZE;
+    if (bytes.length <= limit) {
+      this.dataChannel.send(data);
+      return;
+    }
+    for (const frame of this.buildChunkFrames(bytes, limit)) {
+      this.dataChannel.send(frame);
+    }
+  }
+
+  private buildChunkFrames(bytes: Uint8Array, limit: number): string[] {
+    const pieceSize = Math.min(
+      DATA_CHANNEL_CHUNK_SIZE,
+      Math.floor(
+        (limit - DATA_CHANNEL_CHUNK_OVERHEAD) / BASE64_CHARS_PER_GROUP,
+      ) * BASE64_BYTES_PER_GROUP,
+    );
+    const id = ++this.chunkGroupSeq;
+    const count = Math.ceil(bytes.length / pieceSize);
+    const frames: string[] = [];
+    for (let seq = 0; seq < count; seq++) {
+      const piece = bytes.subarray(seq * pieceSize, (seq + 1) * pieceSize);
+      frames.push(
+        JSON.stringify({
+          type: CHUNK_FRAME_TYPE,
+          id,
+          seq,
+          count,
+          b64: this.bytesToBase64(piece),
+        }),
+      );
+    }
+    return frames;
+  }
+
+  private bytesToBase64(bytes: Uint8Array): string {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += FROM_CHAR_CODE_SLICE) {
+      binary += String.fromCharCode(
+        ...bytes.subarray(i, i + FROM_CHAR_CODE_SLICE),
+      );
+    }
+    return btoa(binary);
   }
 
   private setupSignalingHandlers(): void {
@@ -256,12 +339,12 @@ export class WebRTCTransport extends BaseTransport {
     };
 
     this.dataChannel.onmessage = (event) => {
-      // The server splits oversized messages into "__chunk__" frames (see gateway
-      // _send_ma_api); reassemble them before dispatching. Everything else is a whole message.
+      // The server splits oversized messages into "__chunk__" frames; reassemble them
+      // before dispatching. Everything else is a whole message.
       if (typeof event.data === "string") {
         try {
           const frame = JSON.parse(event.data);
-          if (frame.type === "__chunk__") {
+          if (frame.type === CHUNK_FRAME_TYPE) {
             this.handleChunk(frame);
             return;
           }
@@ -281,10 +364,111 @@ export class WebRTCTransport extends BaseTransport {
         this.handleHttpProxyResponse(parsed);
         return;
       }
+      // open the proxy channel once server_info, the first message on this channel, arrives
+      if (typeof parsed.schema_version === "number") {
+        this.maybeOpenHttpProxyChannel();
+      }
     } catch {
       // not JSON or not an HTTP proxy response
     }
     this.emit("message", data);
+  }
+
+  /**
+   * Handle a message from the http_proxy channel, which carries each proxy response as a
+   * JSON header followed by its body as raw binary frames.
+   */
+  private handleHttpProxyMessage(data: string | ArrayBuffer): void {
+    if (typeof data !== "string") {
+      const pending = this.pendingProxyBody;
+      if (!pending) return;
+      pending.parts.push(new Uint8Array(data));
+      pending.received += data.byteLength;
+      if (pending.received >= pending.size) this.completeHttpProxyBody();
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return; // not JSON; nothing on this channel to dispatch
+    }
+    if (parsed.type !== "http-proxy-response") return;
+    // no point buffering frames for a request that already gave up
+    if (!this.httpProxyCallbacks.has(parsed.id)) return;
+    this.pendingProxyBody = {
+      id: parsed.id,
+      status: parsed.status,
+      headers: parsed.headers,
+      size: parsed.size,
+      parts: [],
+      received: 0,
+    };
+    // an empty body is sent as a header on its own
+    if (parsed.size === 0) this.completeHttpProxyBody();
+  }
+
+  private completeHttpProxyBody(): void {
+    const pending = this.pendingProxyBody;
+    if (!pending) return;
+    this.pendingProxyBody = null;
+    // check for a waiting caller before assembling, which for an image copies real bytes
+    const callbacks = this.httpProxyCallbacks.get(pending.id);
+    if (!callbacks) return;
+    this.httpProxyCallbacks.delete(pending.id);
+    const body = new Uint8Array(pending.received);
+    let offset = 0;
+    for (const part of pending.parts) {
+      body.set(part, offset);
+      offset += part.byteLength;
+    }
+    callbacks.resolve({
+      status: pending.status,
+      headers: pending.headers,
+      body: body.subarray(0, pending.size),
+    });
+  }
+
+  private maybeOpenHttpProxyChannel(): void {
+    if (this.httpProxyChannelRequested) return;
+    this.httpProxyChannelRequested = true;
+    void this.openHttpProxyChannel();
+  }
+
+  private async openHttpProxyChannel(): Promise<void> {
+    try {
+      const channel = await this.openDataChannel(HTTP_PROXY_CHANNEL_LABEL);
+      if (!channel) return;
+      if (!this.httpProxyChannelRequested) {
+        // the connection this channel was opened for is already torn down
+        channel.close();
+        return;
+      }
+      // body frames arrive as raw binary, which must not be surfaced as Blobs
+      channel.binaryType = "arraybuffer";
+      channel.onmessage = (event) => this.handleHttpProxyMessage(event.data);
+      channel.onclose = () => {
+        // a response cut off mid-transfer can never be completed, so drop what it left
+        this.pendingProxyBody = null;
+        if (this.httpProxyChannel === channel) {
+          this.httpProxyChannel = null;
+        }
+        // nothing still in flight here can be answered now, so fail those callers at once
+        // rather than leaving each one waiting out its timeout
+        for (const [id, callbacks] of this.httpProxyCallbacks) {
+          if (!callbacks.onProxyChannel) continue;
+          this.httpProxyCallbacks.delete(id);
+          callbacks.reject(new Error("http_proxy channel closed"));
+        }
+      };
+      this.httpProxyChannel = channel;
+    } catch (error) {
+      // proxying over the API channel remains a working fallback
+      console.warn(
+        "[WebRTCTransport] http_proxy DataChannel unavailable:",
+        error,
+      );
+    }
   }
 
   private handleChunk(frame: {
@@ -460,7 +644,12 @@ export class WebRTCTransport extends BaseTransport {
     headers: Record<string, string>;
     body: Uint8Array;
   }> {
-    if (!this.dataChannel || this.dataChannel.readyState !== "open") {
+    // Falls back to the API channel when the server has no dedicated proxy channel.
+    const channel =
+      this.httpProxyChannel?.readyState === "open"
+        ? this.httpProxyChannel
+        : this.dataChannel;
+    if (!channel || channel.readyState !== "open") {
       throw new Error("DataChannel is not open");
     }
 
@@ -474,12 +663,20 @@ export class WebRTCTransport extends BaseTransport {
       body: Uint8Array;
     }>((resolve, reject) => {
       // Store callbacks
-      this.httpProxyCallbacks.set(requestId, { resolve, reject });
+      this.httpProxyCallbacks.set(requestId, {
+        resolve,
+        reject,
+        onProxyChannel: channel === this.httpProxyChannel,
+      });
 
       // Set timeout
       setTimeout(() => {
         if (this.httpProxyCallbacks.has(requestId)) {
           this.httpProxyCallbacks.delete(requestId);
+          // stop buffering frames nothing is waiting for any more
+          if (this.pendingProxyBody?.id === requestId) {
+            this.pendingProxyBody = null;
+          }
           reject(new Error("HTTP proxy request timeout"));
         }
       }, 30000);
@@ -494,7 +691,7 @@ export class WebRTCTransport extends BaseTransport {
       headers,
     };
 
-    this.dataChannel.send(JSON.stringify(request));
+    channel.send(JSON.stringify(request));
 
     return responsePromise;
   }
@@ -564,13 +761,16 @@ export class WebRTCTransport extends BaseTransport {
     this.setState(TransportState.RECONNECTING);
     this.emit("close", "Connection lost, reconnecting...");
 
-    const backoff = Math.min(
-      this.options.reconnectDelay *
-        Math.pow(this.options.reconnectDelayGrowth, this.reconnectAttempts),
-      this.options.maxReconnectDelay,
-    );
-    // Jitter so reconnects don't line up at fixed intervals.
-    const delay = Math.round(backoff * (0.5 + Math.random() * 0.5));
+    // First retry is immediate; later ones back off with jitter so reconnects don't line up.
+    let delay = 0;
+    if (this.reconnectAttempts > 0) {
+      const backoff = Math.min(
+        this.options.reconnectDelay *
+          Math.pow(this.options.reconnectDelayGrowth, this.reconnectAttempts),
+        this.options.maxReconnectDelay,
+      );
+      delay = Math.round(backoff * (0.5 + Math.random() * 0.5));
+    }
 
     console.log(
       `[WebRTCTransport] Scheduling reconnect attempt ${this.reconnectAttempts + 1} in ${delay}ms`,
@@ -630,6 +830,16 @@ export class WebRTCTransport extends BaseTransport {
       this.dataChannel = null;
     }
 
+    if (this.httpProxyChannel) {
+      this.httpProxyChannel.onopen = null;
+      this.httpProxyChannel.onclose = null;
+      this.httpProxyChannel.onerror = null;
+      this.httpProxyChannel.onmessage = null;
+      this.httpProxyChannel.close();
+      this.httpProxyChannel = null;
+    }
+    this.httpProxyChannelRequested = false;
+
     if (this.peerConnection) {
       // Detach first so close doesn't re-enter handleConnectionFailure().
       this.peerConnection.onicecandidate = null;
@@ -649,16 +859,19 @@ export class WebRTCTransport extends BaseTransport {
     }
     this.httpProxyCallbacks.clear();
     this.chunkGroups.clear();
+    this.pendingProxyBody = null;
   }
 
   /**
-   * Create a new DataChannel for sendspin.
-   * This allows sendspin to use the existing WebRTC connection for audio data.
+   * Open an additional DataChannel alongside the API one, so a feature can use
+   * the existing WebRTC connection for its own stream.
+   *
+   * @param label - Channel label the server routes on, e.g. "sendspin".
    */
-  async createSendspinDataChannel(): Promise<RTCDataChannel | null> {
+  async openDataChannel(label: string): Promise<RTCDataChannel | null> {
     if (!this.peerConnection) {
       console.warn(
-        "[WebRTCTransport] Cannot create sendspin channel: no peer connection",
+        `[WebRTCTransport] Cannot create ${label} channel: no peer connection`,
       );
       return null;
     }
@@ -668,36 +881,36 @@ export class WebRTCTransport extends BaseTransport {
       this.peerConnection.connectionState !== "connecting"
     ) {
       console.warn(
-        "[WebRTCTransport] Cannot create sendspin channel: connection state is",
+        `[WebRTCTransport] Cannot create ${label} channel: connection state is`,
         this.peerConnection.connectionState,
       );
       return null;
     }
 
-    console.debug("[WebRTCTransport] Creating sendspin DataChannel");
+    console.debug(`[WebRTCTransport] Creating ${label} DataChannel`);
 
-    // Create a new DataChannel labeled "sendspin" (ordered for TCP-like behavior)
-    const channel = this.peerConnection.createDataChannel("sendspin", {
+    // Ordered for TCP-like behavior
+    const channel = this.peerConnection.createDataChannel(label, {
       ordered: true,
     });
 
     // Wait for the channel to open
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
-        console.warn("[WebRTCTransport] Sendspin DataChannel open timeout");
-        reject(new Error("Sendspin DataChannel open timeout"));
+        console.warn(`[WebRTCTransport] ${label} DataChannel open timeout`);
+        reject(new Error(`${label} DataChannel open timeout`));
       }, 10000);
 
       channel.onopen = () => {
         clearTimeout(timeout);
-        console.debug("[WebRTCTransport] Sendspin DataChannel opened");
+        console.debug(`[WebRTCTransport] ${label} DataChannel opened`);
         resolve(channel);
       };
 
       channel.onerror = (event) => {
         clearTimeout(timeout);
-        console.error("[WebRTCTransport] Sendspin DataChannel error:", event);
-        reject(new Error("Sendspin DataChannel error"));
+        console.error(`[WebRTCTransport] ${label} DataChannel error:`, event);
+        reject(new Error(`${label} DataChannel error`));
       };
 
       // If channel is already open (unlikely but possible), resolve immediately

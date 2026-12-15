@@ -23,10 +23,11 @@ function playerMediaToMetadata(item: PlayerMedia) {
     },
   ];
 
+  // MediaMetadata rejects null, so unset fields are passed through as undefined
   return new MediaMetadata({
-    title: item.title,
-    artist: item.artist,
-    album: item.album,
+    title: item.title ?? undefined,
+    artist: item.artist ?? undefined,
+    album: item.album ?? undefined,
     artwork,
   });
 }
@@ -88,7 +89,11 @@ export function useMediaBrowserMetaData(player_id?: string) {
   const unwatch_metadata = watch(
     () => mediaMetadata.value,
     (newMetadata) => {
-      if (!newMetadata) return;
+      if (!newMetadata) {
+        navigator.mediaSession.metadata = null;
+        currentMediaMetadata = undefined;
+        return;
+      }
       //Lets make sure that the new media isn't spammed
       if (
         newMetadata.album === currentMediaMetadata?.album &&
