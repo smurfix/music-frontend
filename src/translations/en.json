@@ -1590,6 +1590,14 @@
     "load_more_items": "Load more items...",
     "radio": "Radio",
     "radio_live": "Live",
+    "radio_muted_titles": {
+        "heading": "Muted stream titles",
+        "description": "While this station sends one of these titles, Music Assistant plays silence instead, until a different title arrives. A title must match as a whole, upper and lower case don't matter, and * stands for any text, for example \"Unknown\" or \"*News*\".",
+        "label": "Titles",
+        "saved": "Muted stream titles saved",
+        "save_failed": "Saving the muted stream titles failed: {0}",
+        "load_failed": "Loading the muted stream titles failed: {0}"
+    },
     "muted": "muted",
     "enter_name": "Enter a new (custom) name",
     "image_url": "Input the URL to an image or icon (optional)",

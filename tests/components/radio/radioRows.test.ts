@@ -32,6 +32,7 @@ describe("radioRows", () => {
       "dynamic_sample",
       "tracklist",
       "other_versions",
+      "muted_titles",
       "provider_mappings",
     ]);
     expect(RADIO_ROWS_PREFERENCE_KEY).toBe("radio.rows");
@@ -65,6 +66,27 @@ describe("radioRows", () => {
       contentRow,
       "provider_mappings",
     ]);
+  });
+
+  it("offers muted titles for a broadcast to a user who edits the library", () => {
+    expect(
+      availableRadioRowIds(
+        radio({ is_dynamic: false, is_endless: true }),
+        true,
+      ),
+    ).toEqual([
+      "description",
+      "other_versions",
+      "muted_titles",
+      "provider_mappings",
+    ]);
+  });
+
+  it.each([
+    radio({ is_dynamic: true }),
+    radio({ is_dynamic: false, is_endless: false }),
+  ])("offers no muted titles for a station that is no broadcast", (item) => {
+    expect(availableRadioRowIds(item, true)).not.toContain("muted_titles");
   });
 
   it("resolves saved order and hidden rows against station-specific availability", () => {
