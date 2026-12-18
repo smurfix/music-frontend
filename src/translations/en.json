@@ -1592,7 +1592,7 @@
     "radio_live": "Live",
     "radio_muted_titles": {
         "heading": "Muted stream titles",
-        "description": "While this station sends one of these titles, Music Assistant plays silence instead, until a different title arrives. A title must match as a whole, upper and lower case don't matter, and * stands for any text, for example \"Unknown\" or \"*News*\".",
+        "description": "While this station sends one of these titles, Music Assistant plays silence instead, until a different title arrives. A title must match as a whole, upper and lower case don't matter, and * stands for any text, for example \"Unknown\" or \"*News*\". Enter \"\" (two quotes) to mute while the station sends an empty title; otherwise an empty title changes nothing.",
         "label": "Titles",
         "saved": "Muted stream titles saved",
         "save_failed": "Saving the muted stream titles failed: {0}",
