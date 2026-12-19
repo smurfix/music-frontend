@@ -36,6 +36,11 @@
           :hide-on-empty="true"
         />
 
+        <RadioMutedTitles
+          v-else-if="rowId === 'muted_titles'"
+          :item="itemDetails"
+        />
+
         <DetailAdminCard v-else-if="rowId === 'provider_mappings'">
           <ProviderDetails :item-details="itemDetails" />
         </DetailAdminCard>
@@ -64,10 +69,17 @@ import ItemsListing, {
 } from "@/components/ItemsListing.vue";
 import { availableRadioRowIds, radioRows } from "@/components/radio/radioRows";
 import RadioHero from "@/components/radio/RadioHero.vue";
+import RadioMutedTitles from "@/components/radio/RadioMutedTitles.vue";
 import ProviderDetails from "@/components/ProviderDetails.vue";
 import { useDetailItemUpdates } from "@/composables/useDetailItemUpdates";
 import { api } from "@/plugins/api";
-import { ListingType, MediaType, type Radio } from "@/plugins/api/interfaces";
+import {
+  ListingType,
+  MediaType,
+  Scope,
+  type Radio,
+} from "@/plugins/api/interfaces";
+import { authManager } from "@/plugins/auth";
 import { $t } from "@/plugins/i18n";
 import { computed, ref, watch } from "vue";
 
@@ -80,7 +92,12 @@ const itemDetails = ref<Radio>();
 const rowsEditorOpen = ref(false);
 
 const availableRows = computed(() =>
-  itemDetails.value ? availableRadioRowIds(itemDetails.value) : [],
+  itemDetails.value
+    ? availableRadioRowIds(
+        itemDetails.value,
+        authManager.hasScope(Scope.LIBRARY_WRITE),
+      )
+    : [],
 );
 const visibleRows = computed(() => {
   const { order, hidden } = radioRows.resolve(availableRows.value);

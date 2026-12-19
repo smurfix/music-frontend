@@ -4,6 +4,7 @@ import type { LoadDataParams } from "@/components/ItemsListing.vue";
 import {
   EventType,
   ListingType,
+  Scope,
   SortDirection,
   SortField,
   type Radio,
@@ -20,6 +21,7 @@ const {
   mockSubscribe,
   mockStore,
   mockSetUserPreference,
+  mockHasScope,
 } = vi.hoisted(() => ({
   mockGetRadio: vi.fn<MusicAssistantApi["getRadio"]>(),
   mockGetRadioVersions: vi.fn<MusicAssistantApi["getRadioVersions"]>(),
@@ -31,6 +33,7 @@ const {
     } | null,
   },
   mockSetUserPreference: vi.fn(),
+  mockHasScope: vi.fn<(scope: string) => boolean>(() => false),
 }));
 
 vi.mock("@/plugins/api", () => ({
@@ -41,6 +44,16 @@ vi.mock("@/plugins/api", () => ({
   },
 }));
 vi.mock("@/plugins/store", () => ({ store: mockStore }));
+vi.mock("@/plugins/auth", () => ({
+  authManager: { hasScope: mockHasScope },
+}));
+vi.mock("@/components/radio/RadioMutedTitles.vue", () => ({
+  default: {
+    name: "RadioMutedTitles",
+    props: ["item"],
+    template: '<div data-row="muted_titles" />',
+  },
+}));
 vi.mock("@/composables/userPreferences", () => ({
   setUserPreference: mockSetUserPreference,
 }));
@@ -126,6 +139,20 @@ describe("RadioDetails", () => {
     mockSubscribe.mockReset().mockReturnValue(() => {});
     mockStore.currentUser = { preferences: {} };
     mockSetUserPreference.mockReset();
+    mockHasScope.mockReset().mockReturnValue(false);
+  });
+
+  it("shows the muted titles of a broadcast to a user who edits the library", async () => {
+    mockHasScope.mockImplementation((scope) => scope === Scope.LIBRARY_WRITE);
+
+    const wrapper = await mountDetails();
+
+    expect(renderedRows(wrapper)).toEqual([
+      "description",
+      "other_versions",
+      "muted_titles",
+      "provider_mappings",
+    ]);
   });
 
   it("renders description, radio content and provider details in the default order", async () => {

@@ -1503,6 +1503,30 @@ export class MusicAssistantApi {
     });
   }
 
+  /** The stream titles that silence a radio station while it sends them. */
+  public getRadioMutedTitles(
+    item_id: string,
+    provider_instance_id_or_domain: string,
+  ): Promise<string[]> {
+    return this.sendCommand("music/radios/muted_titles", {
+      item_id,
+      provider_instance_id_or_domain,
+    });
+  }
+
+  /** Set the stream titles that silence a radio station; returns them as stored. */
+  public setRadioMutedTitles(
+    item_id: string,
+    provider_instance_id_or_domain: string,
+    titles: string[],
+  ): Promise<string[]> {
+    return this.sendCommand("music/radios/set_muted_titles", {
+      item_id,
+      provider_instance_id_or_domain,
+      titles,
+    });
+  }
+
   public getRadioTracks(
     item_id: string,
     provider_instance_id_or_domain: string,
